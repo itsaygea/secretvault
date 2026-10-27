@@ -159,8 +159,12 @@ export async function loadSecrets({ reset = true, direction = "current" } = {}) 
   });
   setResourceState("secrets", { loading: false, error: null });
 
+  // Tag suggestions must reflect the vault's complete tag set, not just the
+  // current table view. While the full picker list is loading (or on hard
+  // failure) the visible page is a reasonable fallback.
   const tagsSet = new Set();
-  secretsList.forEach((s) => {
+  const tagSource = getState().secretPickerList.length > 0 ? getState().secretPickerList : secretsList;
+  tagSource.forEach((s) => {
     if (Array.isArray(s.tags)) {
       s.tags.forEach((t) => { if (t && t.trim()) tagsSet.add(t.trim()); });
     }
@@ -170,6 +174,51 @@ export async function loadSecrets({ reset = true, direction = "current" } = {}) 
 
   renderSecretsTable(secretsList, tbody);
   renderSecretsPagination(secretsList.length);
+}
+
+// Fetch the complete, unfiltered secret list (all pages, no search/environment
+// filters) for use in pickers and dropdowns — profile modals must offer every
+// secret regardless of what the Secrets tab happens to be filtered to.
+// Kept separate from the table fetch so pagination/search state never leaks
+// into dropdowns, and so resourceKey-based aborts on the table can't cancel it.
+let secretPickerLoading = false;
+export async function loadSecretPickerList() {
+  if (secretPickerLoading) return;
+  secretPickerLoading = true;
+  try {
+    const collected = [];
+    let cursor = null;
+    for (let page = 0; page < 25 && collected.length < 1000; page++) {
+      const params = new URLSearchParams({ page_size: "200" });
+      if (cursor) params.set("cursor", cursor);
+      const result = await apiGet(`/v1/secrets?${params.toString()}`, { resourceKey: "secret-picker" });
+      if (result.error) break;
+      const responsePage = result.data && typeof result.data === "object" && !Array.isArray(result.data)
+        ? result.data
+        : { data: result.data };
+      const pageList = extractList(responsePage);
+      collected.push(...pageList);
+      cursor = typeof responsePage.next_cursor === "string" && responsePage.next_cursor.length > 0
+        ? responsePage.next_cursor
+        : null;
+      if (!cursor) break;
+    }
+    if (collected.length > 0) {
+      setState({ secretPickerList: collected });
+      // Refresh tag suggestions from the complete list so the add-secret modal
+      // offers every tag in the vault, not just those on the visible page.
+      const tagsSet = new Set();
+      collected.forEach((s) => {
+        if (Array.isArray(s.tags)) {
+          s.tags.forEach((t) => { if (t && t.trim()) tagsSet.add(t.trim()); });
+        }
+      });
+      setState({ allUniqueTags: Array.from(tagsSet).sort() });
+      updateTagsUi();
+    }
+  } finally {
+    secretPickerLoading = false;
+  }
 }
 
 export function handleSecretSearchInput(value) {
@@ -253,6 +302,7 @@ export async function submitAddSecret() {
     if (form) form.reset();
     closeModal("modal-create-secret");
     loadSecrets();
+    loadSecretPickerList();
     loadAdminStats();
     setFormBusy("form-create-secret", false);
   });
@@ -303,6 +353,7 @@ export function deleteSecret(name) {
     if (result.data?.deleted) {
       showToast(`Secret '${name}' deleted successfully!`);
       loadSecrets();
+      loadSecretPickerList();
       loadAdminStats();
     } else {
       showToast("Failed to delete secret", true);

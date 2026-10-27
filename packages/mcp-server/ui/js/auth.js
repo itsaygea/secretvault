@@ -4,7 +4,7 @@ import { showToast } from "./notifications.js";
 import { escapeHtml, apiErrorMessage, base64UrlToBuffer, bufferToBase64Url } from "./utils.js";
 import { closeModal, openModal, openRevealModal, promptConfirmAction } from "./dialog.js";
 import { clearSensitiveState } from "./sensitive.js";
-import { loadSecrets } from "./features/secrets.js";
+import { loadSecrets, loadSecretPickerList } from "./features/secrets.js";
 import { loadClients } from "./features/clients.js";
 import { loadProfiles } from "./features/profiles.js";
 import { fetchSecurityModel, applyModelToState } from "./securityCache.js";
@@ -95,6 +95,7 @@ export function initDashboard() {
 
   loadUserMe();
   loadSecrets();
+  loadSecretPickerList();
   loadClients();
   loadProfiles();
   loadPasskeys();

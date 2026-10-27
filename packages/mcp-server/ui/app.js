@@ -2,7 +2,7 @@ import { showAuthCard, submitLogin, submitRegister, submitSetup, initDashboard, 
 import { updateDocsSnippets, openTotpSetupModal, cancelTotpSetup, verifyTotpSetup, copyBackupCodes, downloadBackupCodes, printBackupCodes, acknowledgeBackupCodes, regenerateBackupCodes, disableTotp, deletePasskey, submitChangePassword } from "./js/features/settings.js";
 import { openAddSecretModal, submitAddSecret, openRotateSecretModal, submitRotateSecret, deleteSecret, addTagPill, loadSecrets, handleSecretSearchInput } from "./js/features/secrets.js";
 import { openCreateClientModal, submitCreateClient, openEditClientModal, submitUpdateClient, viewClientLogs, renderClientLogs, revokeClient, loadClients, handleClientSearchInput } from "./js/features/clients.js";
-import { openCreateProfileModal, renderProfileAuthFields, toggleInlineUserSecret, toggleInlinePassSecret, submitCreateProfile, deleteProfile, loadProfiles, updateProfileRouteGuide, copyProfileProxyUrl, applyProfileTargetOrigin } from "./js/features/profiles.js";
+import { openCreateProfileModal, renderProfileAuthFields, renderEditProfileAuthFields, toggleInlineUserSecret, toggleInlinePassSecret, submitCreateProfile, submitUpdateProfile, openEditProfileModal, deleteProfile, loadProfiles, updateProfileRouteGuide, copyProfileProxyUrl, applyProfileTargetOrigin } from "./js/features/profiles.js";
 import { loadActivity, renderActivity } from "./js/features/activity.js";
 import { loadUsers, loadAdminStats, openAddUserModal, submitAddUser, deleteUser, openAdminResetPassModal, submitAdminResetPassword, resetUser2FA } from "./js/features/users.js";
 import { switchSettingsTab, setupNavigation } from "./js/router.js";
@@ -131,6 +131,7 @@ document.addEventListener("click", (event) => {
     case "regenerate-client-key": regenerateClientKey(target.dataset.clientId, target.dataset.appName); break;
     case "client-logs": viewClientLogs(target.dataset.clientId, target.dataset.appName); break;
     case "revoke-client": revokeClient(target.dataset.clientId); break;
+    case "edit-profile": openEditProfileModal(target.dataset.profileId); break;
     case "delete-profile": deleteProfile(target.dataset.profileId); break;
     case "copy-profile-proxy-url": copyProfileProxyUrl(); break;
     case "apply-profile-target-origin": applyProfileTargetOrigin(); break;
@@ -155,6 +156,7 @@ document.addEventListener("submit", (event) => {
     case "create-client": submitCreateClient(); break;
     case "update-client": submitUpdateClient(); break;
     case "create-profile": submitCreateProfile(); break;
+    case "update-profile": submitUpdateProfile(); break;
     case "add-user": submitAddUser(); break;
     case "change-password": submitChangePassword(); break;
     case "admin-reset-password":
@@ -171,6 +173,7 @@ document.addEventListener("change", (event) => {
     case "inline-user-secret": toggleInlineUserSecret(select.value); break;
     case "inline-pass-secret": toggleInlinePassSecret(select.value); break;
     case "profile-auth-fields": renderProfileAuthFields(select.value); break;
+    case "edit-profile-auth-fields": renderEditProfileAuthFields(select.value, getState().currentEditProfile || {}); break;
     case "private-network-warning": {
       const warn = document.getElementById("private-network-warning");
       if (warn) warn.style.display = select.checked ? "block" : "none";

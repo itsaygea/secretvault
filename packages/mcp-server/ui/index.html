@@ -897,6 +897,10 @@
           </div>
         </div>
         <p style="font-size: 0.82rem; color: var(--text-muted); margin-bottom: 0.75rem;">Create a scoped client in <strong>Clients</strong> to obtain a real <code class="code-tag">sv_…</code> linking key, then replace <code class="code-tag">&lt;YOUR_LINKING_KEY&gt;</code> below.</p>
+        <div style="border: 1px solid var(--card-border); border-left: 3px solid var(--accent-cyan); border-radius: 8px; padding: 0.65rem 0.85rem; margin-bottom: 0.9rem; background: rgba(255,255,255,0.02);">
+          <p style="font-size: 0.78rem; margin: 0 0 0.35rem 0; color: var(--text-muted);"><strong style="color: var(--accent-cyan);">🔑 Key hygiene for env-based tools:</strong> never paste raw provider keys (<code class="code-tag">sk-****1234</code> style) into <code class="code-tag">~/.bashrc</code>, <code class="code-tag">~/.zshrc</code>, or shell history.</p>
+          <p style="font-size: 0.78rem; margin: 0; color: var(--text-muted);">Store the key once in the vault, then either route the tool through <code class="code-tag">/proxy/&lt;service&gt;/…</code> (key injected server-side, never leaves the vault) or launch it with <code class="code-tag">secretvault run --secret &lt;NAME&gt; --env &lt;ENV_VAR&gt; -- &lt;command&gt;</code> (value injected only into the child process environment). See the last two snippets below.</p>
+        </div>
         <div id="integrations-snippets"></div>
       </div>
     </div>
@@ -1645,6 +1649,64 @@
         <div style="display: flex; gap: 0.5rem; margin-top: 1.25rem;">
           <button type="submit" class="btn btn-primary" style="flex: 1;">Create Profile</button>
           <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal-id="modal-create-profile">Cancel</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Edit Profile Modal -->
+  <div id="modal-edit-profile" class="modal-overlay">
+    <div class="modal">
+      <button class="modal-close-x" data-action="close-modal" data-modal-id="modal-edit-profile">✕</button>
+      <h3 class="modal-title">✏️ Edit Service Profile</h3>
+      <p class="modal-desc">Update the upstream URL, credentials, or egress policy. The service name (and its <code class="code-tag">/proxy/:service/*</code> route) cannot be changed.</p>
+
+      <form id="form-edit-profile" data-submit-action="update-profile">
+        <div class="form-group">
+          <label class="form-label">Service Name (fixed route identity)</label>
+          <input type="text" id="edit-profile-service" class="form-input" disabled>
+          <p class="profile-route-guide-copy" style="margin-top: 0.35rem;">Route: <code id="edit-profile-route" class="code-tag">—</code></p>
+        </div>
+        <div class="form-group">
+          <label class="form-label">Target Upstream URL</label>
+          <input type="url" id="edit-profile-target" class="form-input" required placeholder="https://api.example.com">
+        </div>
+        <div class="form-group">
+          <label class="form-label">Auth Method</label>
+          <select id="edit-profile-auth-method" class="form-select" data-change-action="edit-profile-auth-fields">
+            <option value="bearer">Bearer Token</option>
+            <option value="basic">Basic Auth (Username + Password)</option>
+            <option value="header">Custom Header (e.g. X-API-Key)</option>
+            <option value="cookie">Cookie (e.g. session cookie name)</option>
+          </select>
+        </div>
+
+        <div id="edit-profile-auth-fields">
+          <!-- Dynamic Auth Inputs Rendered via JS -->
+        </div>
+
+        <details style="margin-top: 0.75rem; border-top: 1px solid var(--card-border); padding-top: 0.75rem;">
+          <summary style="cursor: pointer; color: var(--accent-cyan); font-size: 0.85rem;">⚙️ Egress & request policy (advanced)</summary>
+          <div style="margin-top: 0.75rem;">
+            <div class="form-group">
+              <label class="form-label">Allowed HTTP Methods (comma-separated, blank = all supported)</label>
+              <input type="text" id="edit-profile-allowed-methods" class="form-input" placeholder="GET, POST">
+            </div>
+            <div class="form-group">
+              <label class="form-label">Allowed Path Prefixes (comma-separated, Blank = <code>/</code>)</label>
+              <input type="text" id="edit-profile-allowed-paths" class="form-input" placeholder="/api/v1, /api/v2">
+            </div>
+            <div class="form-group" style="display: flex; align-items: center; gap: 0.5rem;">
+              <input type="checkbox" id="edit-profile-allow-private-network">
+              <label for="edit-profile-allow-private-network" class="form-label" style="margin: 0;">Allow private-network destination (admin only)</label>
+            </div>
+            <p style="font-size: 0.78rem; color: var(--accent-warning, #f0ad4e); margin-top: 0.25rem;">⚠️ Private-network destinations are reachable only by administrators. Off by default.</p>
+          </div>
+        </details>
+
+        <div style="display: flex; gap: 0.5rem; margin-top: 1.25rem;">
+          <button type="submit" class="btn btn-primary" style="flex: 1;">Save Changes</button>
+          <button type="button" class="btn btn-secondary" data-action="close-modal" data-modal-id="modal-edit-profile">Cancel</button>
         </div>
       </form>
     </div>

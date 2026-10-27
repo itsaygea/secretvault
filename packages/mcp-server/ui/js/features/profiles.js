@@ -1,10 +1,10 @@
 import { getState, setState } from "../state.js";
-import { getActiveToken, apiGet, apiPost, apiDelete, withMutationGuard } from "../api.js";
+import { getActiveToken, apiGet, apiPost, apiPut, apiDelete, withMutationGuard } from "../api.js";
 import { showToast } from "../notifications.js";
 import { escapeHtml, apiErrorMessage, extractList, copySnippetText } from "../utils.js";
 import { closeModal, openModal, promptConfirmAction } from "../dialog.js";
 import { setResourceState } from "../state.js";
-import { loadSecrets } from "./secrets.js";
+import { loadSecrets, loadSecretPickerList } from "./secrets.js";
 import { buildProfileRoutePreview, getCurrentVaultOrigin } from "./profileProxyGuide.js";
 
 function setFormBusy(formId, busy) {
@@ -29,6 +29,7 @@ export async function loadProfiles() {
 
   const data = extractList(result.data);
   setResourceState("profiles", { loading: false, error: null });
+  setState({ profilesList: data });
 
   if (data.length === 0) {
     tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color: var(--text-muted);">No service profiles configured yet. Click "+ Create Profile".</td></tr>`;
@@ -50,6 +51,7 @@ export async function loadProfiles() {
       <td><code class="code-tag">${mappedSecret}</code></td>
       <td style="text-align: right;">
         <div class="btn-action-group">
+          <button class="btn btn-secondary btn-sm" data-action="edit-profile" data-profile-id="${pId}">Edit</button>
           <button class="btn btn-danger btn-sm" data-action="delete-profile" data-profile-id="${pId}">Delete</button>
         </div>
       </td>
@@ -60,13 +62,33 @@ export async function loadProfiles() {
     .join("");
 }
 
-export function openCreateProfileModal() {
+// Dropdowns in profile modals must list the complete vault contents, never the
+// Secrets tab's current search/filter/pagination view.
+function getSecretPickerOptions() {
+  const picker = getState().secretPickerList;
+  const list = picker.length > 0 ? picker : getState().secretsList;
+  return list
+    .map((s) => `<option value="${escapeHtml(s.name)}">${escapeHtml(s.display_name || s.name)}</option>`)
+    .join("");
+}
+
+export async function openCreateProfileModal() {
   const form = document.querySelector("#modal-create-profile form");
   if (form) form.reset();
   const authMethodEl = document.getElementById("new-profile-auth-method");
   if (authMethodEl) authMethodEl.value = "bearer";
   renderProfileAuthFields("bearer");
   updateProfileRouteGuide();
+  // Make sure the dropdown offers the complete secret list even if the Secrets
+  // tab is currently filtered — re-render once the full list lands.
+  if (getState().secretPickerList.length === 0) {
+    void loadSecretPickerList().then(() => {
+      if (document.getElementById("modal-create-profile")?.classList.contains("active")) {
+        const current = document.getElementById("new-profile-auth-method")?.value || "bearer";
+        renderProfileAuthFields(current);
+      }
+    });
+  }
   openModal("modal-create-profile", { focusSelector: "#modal-create-profile .form-input" });
 }
 
@@ -133,9 +155,7 @@ export function renderProfileAuthFields(method) {
   const container = document.getElementById("profile-auth-fields");
   if (!container) return;
 
-  const secretOptions = getState().secretsList
-    .map((s) => `<option value="${escapeHtml(s.name)}">${escapeHtml(s.display_name || s.name)}</option>`)
-    .join("");
+  const secretOptions = getSecretPickerOptions();
   const userSecretOptionsHtml = secretOptions
     ? `<option value="">— Select a username secret —</option>${secretOptions}<option value="__create_new__">➕ Create New Username Secret...</option>`
     : `<option value="__create_new__" selected>➕ Create New Username Secret...</option>`;
@@ -190,8 +210,9 @@ export function renderProfileAuthFields(method) {
         <label class="form-label" style="color: var(--accent-cyan); font-size: 0.78rem; margin: 0;">✨ Create New Secret</label>
         <button type="button" class="btn btn-secondary" data-action="random-password" data-target-id="inline-pass-secret-value" style="padding: 0.15rem 0.4rem; font-size: 0.72rem;">🎲 Random Password</button>
       </div>
+      <input type="text" id="inline-pass-secret-name" class="form-input" placeholder="Secret Name (e.g. QBIT_PASS)" style="margin-bottom: 0.5rem; font-size: 0.8rem;" autocomplete="off" autocorrect="off" spellcheck="false">
       <div style="display: flex; gap: 0.3rem;">
-        <input type="password" id="inline-pass-secret-value" class="form-input" placeholder="Secret Value (e.g. sk-...)" style="font-size: 0.8rem;" autocomplete="off" autocorrect="off" spellcheck="false">
+        <input type="password" id="inline-pass-secret-value" class="form-input" placeholder="Secret Value (e.g. EXAMPLE_API_KEY)" style="font-size: 0.8rem;" autocomplete="off" autocorrect="off" spellcheck="false">
         <button type="button" class="btn btn-secondary" data-action="toggle-password" data-target-id="inline-pass-secret-value" aria-label="Show password" style="padding: 0.15rem 0.4rem; font-size: 0.72rem; min-width: 38px;">Show</button>
       </div>
     </div>
@@ -264,11 +285,160 @@ export async function submitCreateProfile() {
       showToast(`Service profile '${result.data.name}' created successfully!${note}`);
       closeModal("modal-create-profile");
       loadSecrets();
+      loadSecretPickerList();
       loadProfiles();
     } else {
       showToast("Failed to create service profile", true);
     }
     setFormBusy("form-create-profile", false);
+  });
+}
+
+// ── Edit profile ─────────────────────────────────────────────────────
+// Re-renders the dynamic auth inputs for the edit modal. Unlike create,
+// editing cannot mint new secrets inline — existing secrets only.
+export function renderEditProfileAuthFields(method, selected = {}) {
+  const container = document.getElementById("edit-profile-auth-fields");
+  if (!container) return;
+
+  const secretOptions = getSecretPickerOptions();
+  const secretSelectOptions = secretOptions
+    ? `<option value="">— Select a secret —</option>${secretOptions}`
+    : `<option value="">— No secrets available —</option>`;
+  const withSelected = (html, current) => {
+    return current ? html.replace(`value="${escapeHtml(current)}"`, `value="${escapeHtml(current)}" selected`) : html;
+  };
+
+  let fieldsHtml = "";
+
+  if (method === "basic") {
+    const userSelect = withSelected(`
+      <div class="form-group">
+        <label class="form-label">Basic Auth Username Secret</label>
+        <select id="edit-profile-user-secret-select" class="form-select">
+          ${secretSelectOptions}
+        </select>
+      </div>
+    `, selected.user_secret_name);
+    fieldsHtml += userSelect;
+  } else if (method === "header") {
+    fieldsHtml += `
+      <div class="form-group">
+        <label class="form-label">Header Name (e.g. X-API-Key)</label>
+        <input type="text" id="edit-profile-header-name" class="form-input" required placeholder="X-API-Key" value="${escapeHtml(selected.header_name || "")}">
+      </div>
+    `;
+  } else if (method === "cookie") {
+    fieldsHtml += `
+      <div class="form-group">
+        <label class="form-label">Cookie Name (e.g. session)</label>
+        <input type="text" id="edit-profile-cookie-name" class="form-input" required placeholder="session" value="${escapeHtml(selected.cookie_name || "")}">
+      </div>
+    `;
+  }
+
+  const labelText = method === "basic" ? "Basic Auth Password Secret" : method === "header" ? "Header Value Secret" : method === "cookie" ? "Cookie Value Secret" : "Bearer Token Secret";
+  const passSelect = withSelected(`
+    <div class="form-group">
+      <label class="form-label">${labelText}</label>
+      <select id="edit-profile-pass-secret-select" class="form-select" required>
+        ${secretSelectOptions}
+      </select>
+    </div>
+  `, selected.pass_secret_name);
+  fieldsHtml += passSelect;
+
+  container.innerHTML = fieldsHtml;
+}
+
+export async function openEditProfileModal(profileId) {
+  const profile = (getState().profilesList || []).find((p) => p.id === profileId);
+  if (!profile) {
+    showToast("Profile not found — try reloading the Services tab.", true);
+    return;
+  }
+
+  const form = document.querySelector("#modal-edit-profile form");
+  if (form) form.reset();
+
+  setState({ currentEditProfile: profile });
+  const serviceEl = document.getElementById("edit-profile-service");
+  if (serviceEl) serviceEl.value = profile.name;
+  const routeEl = document.getElementById("edit-profile-route");
+  if (routeEl) routeEl.textContent = `${getCurrentVaultOrigin()}/proxy/${profile.name}/...`;
+  const targetEl = document.getElementById("edit-profile-target");
+  if (targetEl) targetEl.value = profile.target_url;
+  const authEl = document.getElementById("edit-profile-auth-method");
+  if (authEl) authEl.value = profile.auth_method;
+  const methodsEl = document.getElementById("edit-profile-allowed-methods");
+  if (methodsEl) methodsEl.value = Array.isArray(profile.allowed_methods) ? profile.allowed_methods.join(", ") : "";
+  const pathsEl = document.getElementById("edit-profile-allowed-paths");
+  if (pathsEl) pathsEl.value = Array.isArray(profile.allowed_path_prefixes) ? profile.allowed_path_prefixes.join(", ") : "";
+  const privateEl = document.getElementById("edit-profile-allow-private-network");
+  if (privateEl) privateEl.checked = Boolean(profile.allow_private_network);
+
+  renderEditProfileAuthFields(profile.auth_method, profile);
+
+  // Dropdowns must show the complete vault, not a filtered Secrets-tab view.
+  if (getState().secretPickerList.length === 0) {
+    void loadSecretPickerList().then(() => {
+      if (document.getElementById("modal-edit-profile")?.classList.contains("active")) {
+        const method = document.getElementById("edit-profile-auth-method")?.value || profile.auth_method;
+        renderEditProfileAuthFields(method, getState().currentEditProfile || profile);
+      }
+    });
+  }
+
+  openModal("modal-edit-profile", { focusSelector: "#edit-profile-target" });
+}
+
+export async function submitUpdateProfile() {
+  await withMutationGuard("update-profile", async () => {
+    setFormBusy("form-edit-profile", true);
+    const profile = getState().currentEditProfile;
+    if (!profile) {
+      showToast("No profile selected for editing.", true);
+      setFormBusy("form-edit-profile", false);
+      return;
+    }
+
+    const enteredTargetUrl = document.getElementById("edit-profile-target").value.trim();
+    const routePreview = buildProfileRoutePreview(enteredTargetUrl, profile.name, getCurrentVaultOrigin());
+    const target_url = routePreview.valid ? routePreview.targetOrigin : enteredTargetUrl;
+    const auth_method = document.getElementById("edit-profile-auth-method").value;
+    const header_name = document.getElementById("edit-profile-header-name")?.value.trim() || null;
+    const cookie_name = document.getElementById("edit-profile-cookie-name")?.value.trim() || null;
+    const user_secret_name = auth_method === "basic" ? (document.getElementById("edit-profile-user-secret-select")?.value || null) : null;
+    const pass_secret_name = document.getElementById("edit-profile-pass-secret-select")?.value || "";
+
+    if (!pass_secret_name) {
+      showToast("Please select a credential secret", true);
+      setFormBusy("form-edit-profile", false);
+      return;
+    }
+
+    const allowed_methods_raw = document.getElementById("edit-profile-allowed-methods")?.value.trim() || "";
+    const allowed_paths_raw = document.getElementById("edit-profile-allowed-paths")?.value.trim() || "";
+    const allow_private_network = !!document.getElementById("edit-profile-allow-private-network")?.checked;
+
+    const payload = { name: profile.name, target_url, auth_method, user_secret_name, pass_secret_name, header_name, cookie_name, allow_private_network };
+    // Blank policy fields mean "all supported" — omit them so the server applies
+    // its defaults, exactly like the create flow (an empty array would be a 400).
+    if (allowed_methods_raw) payload.allowed_methods = allowed_methods_raw.split(",").map((s) => s.trim().toUpperCase()).filter(Boolean);
+    if (allowed_paths_raw) payload.allowed_path_prefixes = allowed_paths_raw.split(",").map((s) => s.trim()).filter(Boolean);
+
+    const result = await apiPut(`/v1/service-profiles/${encodeURIComponent(profile.id)}`, payload);
+    if (result.error) {
+      showToast(result.error.message || "Failed to update service profile", true);
+      setFormBusy("form-edit-profile", false);
+      return;
+    }
+
+    showToast(`Service profile '${profile.name}' updated successfully!`);
+    closeModal("modal-edit-profile");
+    setState({ currentEditProfile: null });
+    loadProfiles();
+    setFormBusy("form-edit-profile", false);
   });
 }
 

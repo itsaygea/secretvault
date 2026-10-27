@@ -107,6 +107,10 @@ export function apiPatch(path, body, opts = {}) {
   return apiFetch(path, { ...opts, method: "PATCH", body });
 }
 
+export function apiPut(path, body, opts = {}) {
+  return apiFetch(path, { ...opts, method: "PUT", body });
+}
+
 export function apiDelete(path, opts = {}) {
   return apiFetch(path, { ...opts, method: "DELETE" });
 }

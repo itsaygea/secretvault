@@ -15,9 +15,15 @@ const state = {
   currentBackupCodesRemaining: 0,
   pendingBackupCodes: [],
   secretsList: [],
+  // Complete unfiltered secret list (all pages) used by pickers/dropdowns —
+  // deliberately separate from secretsList so table search/filter/pagination
+  // state can never leak into the secret dropdowns (e.g. in profile modals).
+  secretPickerList: [],
   secretPagination: { pageSize: 25, page: 1, hasNext: false },
   clientAppsList: [],
   clientPagination: { pageSize: 25, page: 1, hasNext: false },
+  profilesList: [],
+  currentEditProfile: null,
   activityRows: [],
   activeClientLogs: [],
   activeResetUserId: null,
