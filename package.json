@@ -8,7 +8,9 @@
     "secretvault-cli": "./bin/secretvault-mcp.js",
     "secretvault-mcp": "./bin/secretvault-mcp.js"
   },
-  "workspaces": ["packages/*"],
+  "workspaces": [
+    "packages/*"
+  ],
   "scripts": {
     "clean": "rm -rf packages/*/dist",
     "prebuild": "npm run clean",
@@ -18,7 +20,6 @@
     "check:openapi-drift": "node scripts/check-openapi-drift.mjs",
     "prepare": "npm run build",
     "dev:mcp": "tsx packages/mcp-server/src/index.ts",
-
     "deploy": "bash scripts/deploy.sh",
     "test": "node --import tsx --test --test-reporter=spec 'packages/*/src/**/*.test.ts'"
   },
@@ -26,21 +27,19 @@
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@secretvault/shared": "file:packages/shared",
     "@simplewebauthn/server": "^13.1.2",
-
     "@supabase/supabase-js": "^2.45.0",
     "bcryptjs": "^2.4.3",
     "express": "^5.2.1",
     "otplib": "^12.0.1",
     "pg": "^8.16.3",
     "qrcode": "^1.5.4",
-    "zod": "^3.23.0"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
-
-    "typescript": "^5.5.0",
     "@secretvault/testing": "file:packages/testing",
-    "tsx": "^4.16.0",
-    "@types/node": "^22.0.0"
+    "@types/node": "^22.0.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.5.0"
   },
   "overrides": {
     "@hono/node-server": "^2.0.11",
