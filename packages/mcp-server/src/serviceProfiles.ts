@@ -319,12 +319,176 @@ class ClientError extends Error {
   }
 }
 
+/**
+ * PUT /v1/service-profiles/{id} — edit an existing profile.
+ *
+ * Mirrors handleCreateProfile's validation exactly (target URL policy, egress
+ * allowlist, admin-gated private networks, proxy method/path policies, injected
+ * header/cookie name rules) with two differences appropriate to editing:
+ *   - the profile name (and therefore its proxy route) is immutable;
+ *   - referenced secrets must already exist — inline creation is not available
+ *     on update, so `create_secrets` is rejected outright.
+ */
+export async function handleUpdateProfile(
+  supabase: SupabaseClient<Database, "secretvault">,
+  userId: string,
+  profileId: string,
+  body: {
+    name?: string;
+    target_url?: string;
+    auth_method?: string;
+    user_secret_name?: string;
+    pass_secret_name?: string;
+    header_name?: string;
+    cookie_name?: string;
+    allow_private_network?: boolean;
+    allowed_methods?: string[];
+    allowed_path_prefixes?: string[];
+    create_secrets?: unknown;
+  },
+  isAdmin = false,
+  clientId: string | null = null,
+  actorUsername: string | null = null,
+): Promise<{ status: number; body: unknown }> {
+  const { target_url, auth_method, user_secret_name, pass_secret_name, header_name, cookie_name, allow_private_network = false } = body;
+
+  const { data: existing } = await supabase
+    .from("service_profiles")
+    .select("id, name, target_url, auth_method, allow_private_network")
+    .eq("id", profileId)
+    .eq("user_id", userId)
+    .single();
+  if (!existing) return { status: 404, body: { error: "Profile not found" } };
+
+  if (body.name !== undefined && canonicalServiceName(body.name) !== existing.name) {
+    return { status: 400, body: { error: "Profile name cannot be changed — it is the proxy route identity. Delete and recreate the profile to rename it." } };
+  }
+
+  if (body.create_secrets !== undefined) {
+    return { status: 400, body: { error: "create_secrets is not supported when updating a profile — create or rotate secrets from the Secrets tab first" } };
+  }
+
+  if (!target_url || !auth_method) {
+    return { status: 400, body: { error: "target_url and auth_method are required" } };
+  }
+
+  try {
+    const target = validateTargetUrl(target_url, allow_private_network);
+    if (allow_private_network && !isAdmin) {
+      return { status: 403, body: { error: "Private-network destinations require an administrator session" } };
+    }
+    const allowlistedOrigins = parseEgressAllowlist(process.env.SECRETVAULT_EGRESS_ALLOWLIST);
+    if (!isAdmin && !isTargetOriginAllowed(target, allowlistedOrigins)) {
+      return { status: 403, body: { error: "Destination origin is not in the configured egress allowlist" } };
+    }
+  } catch (error) {
+    return { status: 400, body: { error: error instanceof Error ? error.message : "Invalid target_url" } };
+  }
+  const allowedMethods = normalizeProxyMethods(body.allowed_methods);
+  if (allowedMethods.length === 0) return { status: 400, body: { error: "allowed_methods must contain at least one supported HTTP method" } };
+  const pathPolicy = validateProxyPathPrefixes(body.allowed_path_prefixes);
+  if (!pathPolicy.valid) return { status: 400, body: { error: pathPolicy.error } };
+
+  if (!VALID_METHODS.includes(auth_method)) {
+    return { status: 400, body: { error: `auth_method must be one of: ${VALID_METHODS.join(", ")}` } };
+  }
+
+  if (!pass_secret_name) {
+    return { status: 400, body: { error: "pass_secret_name is required (the secret holding the credential)" } };
+  }
+
+  if (auth_method === "header") {
+    if (typeof header_name !== "string" || header_name.length === 0) {
+      return { status: 400, body: { error: "header_name is required for auth_method 'header'" } };
+    }
+    if (validateInjectedName("header", header_name) === null) {
+      return { status: 400, body: { error: "header_name must be a valid HTTP field-name token and must not be a reserved hop-by-hop, framing, routing, or credential header" } };
+    }
+  } else if (typeof header_name === "string" && header_name.length > 0) {
+    return { status: 400, body: { error: "header_name is only valid for auth_method 'header'" } };
+  }
+
+  if (auth_method === "cookie") {
+    if (typeof cookie_name !== "string" || cookie_name.length === 0) {
+      return { status: 400, body: { error: "cookie_name is required for auth_method 'cookie'" } };
+    }
+    if (validateInjectedName("cookie", cookie_name) === null) {
+      return { status: 400, body: { error: "cookie_name must be a valid cookie token (letters, digits, and !#$%&'*+-.^_`|~)" } };
+    }
+  } else if (typeof cookie_name === "string" && cookie_name.length > 0) {
+    return { status: 400, body: { error: "cookie_name is only valid for auth_method 'cookie'" } };
+  }
+
+  // Referenced secrets must already exist — unlike create (which allows forward
+  // references to inline-created secrets), an update re-points the profile at
+  // secrets the user must have created or rotated beforehand.
+  const resolvedUserSecret = user_secret_name ? canonicalName(user_secret_name) : null;
+  const resolvedPassSecret = canonicalName(pass_secret_name);
+  const referencedNames = [resolvedPassSecret, ...(resolvedUserSecret ? [resolvedUserSecret] : [])];
+  const { data: foundSecrets } = await supabase
+    .from("secrets")
+    .select("name")
+    .eq("user_id", userId)
+    .in("name", referencedNames);
+  const foundNames = new Set((foundSecrets ?? []).map((row: { name: string }) => row.name));
+  for (const ref of referencedNames) {
+    if (!foundNames.has(ref)) {
+      return { status: 400, body: { error: `Secret '${ref}' not found — create it in the Secrets tab before referencing it here` } };
+    }
+  }
+
+  const updates = {
+    target_url,
+    auth_method,
+    user_secret_name: resolvedUserSecret,
+    pass_secret_name: resolvedPassSecret,
+    header_name: header_name ?? null,
+    cookie_name: cookie_name ?? null,
+    allow_private_network,
+    allowed_methods: allowedMethods,
+    allowed_path_prefixes: pathPolicy.prefixes,
+  };
+
+  const changedFields = Object.keys(updates).filter((key) => {
+    const before = (existing as Record<string, unknown>)[key];
+    const after = (updates as Record<string, unknown>)[key];
+    return JSON.stringify(before) !== JSON.stringify(after);
+  });
+
+  const { data, error } = await supabase
+    .from("service_profiles")
+    .update(updates)
+    .eq("id", profileId)
+    .eq("user_id", userId)
+    .select("id, name, target_url, auth_method, user_secret_name, pass_secret_name, header_name, cookie_name, allow_private_network, allowed_methods, allowed_path_prefixes, created_at")
+    .single();
+
+  if (error) return { status: 500, body: { error: error.message } };
+  if (!data) return { status: 404, body: { error: "Profile not found" } };
+
+  void recordAuditEvent(supabase, {
+    userId,
+    clientId,
+    actorUsername,
+    secretName: "system",
+    accessType: "service_profile_update",
+    caller: "rest:/api/service-profiles/:id",
+    metadata: {
+      profile_id: profileId,
+      profile_name: data.name,
+      changed_fields: changedFields.join(","),
+      target_url: data.target_url,
+    },
+  }).catch(() => undefined);
+
+  return { status: 200, body: data };
+}
+
 export async function handleDeleteProfile(
   supabase: SupabaseClient<Database, "secretvault">,
   userId: string,
   profileId: string,
-): Promise<{ status: number; body: unknown }> {
-  const { data: profile } = await supabase
+): Promise<{ status: number; body: unknown }> {  const { data: profile } = await supabase
     .from("service_profiles")
     .select("id, name")
     .eq("id", profileId)

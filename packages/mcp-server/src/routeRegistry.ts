@@ -135,6 +135,7 @@ export const ROUTES: readonly RouteSpec[] = [
   { method: "GET", path: "/v1/service-profiles", auth: "scope", scope: "profiles:read" },
   { method: "POST", path: "/v1/service-profiles", auth: "scope", scope: "profiles:write" },
   { method: "DELETE", path: "/v1/service-profiles/{id}", auth: "scope", scope: "profiles:write" },
+  { method: "PUT", path: "/v1/service-profiles/{id}", auth: "scope", scope: "profiles:write" },
   { method: "GET", path: "/v1/user/logs", auth: "scope", scope: "secrets:metadata:read" },
   { method: "GET", path: "/v1/user/logs/export", auth: "scope", scope: "secrets:metadata:read" },
   { method: "POST", path: "/v1/client/token", auth: "scope", scope: "proxy:*" },

@@ -148,6 +148,7 @@ import {
 import {
   handleListProfiles,
   handleCreateProfile,
+  handleUpdateProfile,
   handleDeleteProfile,
 } from "./serviceProfiles.js";
 import { handleProxyRequest, destroyProxyAgents } from "./proxy.js";
@@ -1050,10 +1051,18 @@ async function handleApiRoute(req: IncomingMessage, res: ServerResponse, url: UR
     return sendResponse(await handleCreateProfile(supabase, authCtx.userId, body, isSessionPrincipal(authCtx) && authCtx.isAdmin, masterKey, authCtx.clientId, authCtx.username));
   }
 
-  const profileDeleteMatch = url.pathname.match(/^\/api\/service-profiles\/([^/]+)$/);
-  if (profileDeleteMatch && req.method === "DELETE") {
+  const profileIdMatch = url.pathname.match(/^\/api\/service-profiles\/([^/]+)$/);
+  if (profileIdMatch && req.method === "DELETE") {
     if (!requireScope("profiles:write")) return;
-    return sendResponse(await handleDeleteProfile(supabase, authCtx.userId, profileDeleteMatch[1]));
+    return sendResponse(await handleDeleteProfile(supabase, authCtx.userId, profileIdMatch[1]));
+  }
+
+  if (profileIdMatch && req.method === "PUT") {
+    if (!requireScope("profiles:write")) return;
+    const body = await parseBodyOr413() as Parameters<typeof handleUpdateProfile>[3] | null;
+    if (!body) return;
+    if (body.allow_private_network && !requireAdminSession()) return;
+    return sendResponse(await handleUpdateProfile(supabase, authCtx.userId, profileIdMatch[1], body, isSessionPrincipal(authCtx) && authCtx.isAdmin, authCtx.clientId, authCtx.username));
   }
 
   // ── Client Applications ───────────────────────────────────────────

@@ -1348,6 +1348,42 @@
           }
         },
         "x-sv-auth": "scope"
+      },
+      "put": {
+        "operationId": "updateServiceProfile",
+        "summary": "Update a service profile (name/route is immutable; referenced secrets must exist)",
+        "tags": [
+          "Profiles"
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "$ref": "#/components/parameters/Id"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "$ref": "#/components/responses/Json"
+          },
+          "default": {
+            "$ref": "#/components/responses/Error"
+          }
+        },
+        "x-sv-auth": "scope"
       }
     },
     "/v1/settings": {
