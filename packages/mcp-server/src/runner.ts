@@ -18,10 +18,12 @@ export function buildChildSpawn(
   secretValue: string,
   cmdArgs: string[],
   allowArgSubstitution: boolean,
+  envKey?: string,
 ): { env: NodeJS.ProcessEnv; argv: string[] } {
-  const env: NodeJS.ProcessEnv = { ...process.env, [secretName]: secretValue };
+  const injectKey = envKey || secretName;
+  const env: NodeJS.ProcessEnv = { ...process.env, [injectKey]: secretValue };
   const argv = allowArgSubstitution
-    ? cmdArgs.map(arg => arg.replace(`$${secretName}`, secretValue).replace(`%${secretName}%`, secretValue))
+    ? cmdArgs.map(arg => arg.replace(`$${injectKey}`, secretValue).replace(`%${injectKey}%`, secretValue))
     : cmdArgs;
   return { env, argv };
 }
@@ -41,6 +43,7 @@ export async function handleRunCli(): Promise<void> {
   const args = process.argv.slice(3);
 
   let secretName = "";
+  let envKey = "";
   let allowArgSubstitution = false;
 
   const stored = loadClientCredentials();
@@ -55,6 +58,9 @@ export async function handleRunCli(): Promise<void> {
     if (optionsArgs[i] === "--secret" && optionsArgs[i + 1]) {
       secretName = optionsArgs[i + 1];
       i++;
+    } else if (optionsArgs[i] === "--env" && optionsArgs[i + 1]) {
+      envKey = optionsArgs[i + 1];
+      i++;
     } else if (optionsArgs[i] === "--allow-arg-substitution") {
       allowArgSubstitution = true;
     }
@@ -62,6 +68,15 @@ export async function handleRunCli(): Promise<void> {
 
   if (!secretName) {
     console.error("[secretvault] Error: --secret <NAME> is required");
+    console.error("Usage: secretvault run --secret <NAME> [--env <ENV_VAR>] -- <command> [args...]");
+    process.exit(1);
+  }
+
+  // Env vars the child can actually consume. Secret names are canonically
+  // lowercase on the server (e.g. deepseek_api_key), so --env exists to map
+  // them onto conventional UPPER_CASE env names (e.g. DEEPSEEK_API_KEY).
+  if (envKey && !/^[A-Za-z_][A-Za-z0-9_]*$/.test(envKey)) {
+    console.error(`[secretvault] Error: invalid --env name '${envKey}' (must match [A-Za-z_][A-Za-z0-9_]*)`);
     process.exit(1);
   }
 
@@ -113,8 +128,9 @@ export async function handleRunCli(): Promise<void> {
     });
 
     // SV-AUD-007: inject the secret only into the child environment, never argv.
-    // Legacy argument substitution is opt-in only.
-    const { env, argv } = buildChildSpawn(secretName, secretValue, cmdArgs, allowArgSubstitution);
+    // Legacy argument substitution is opt-in only. With --env, the value lands
+    // under the caller-chosen env var name instead of the secret name.
+    const { env, argv } = buildChildSpawn(secretName, secretValue, cmdArgs, allowArgSubstitution, envKey || undefined);
 
     await new Promise<void>((resolve) => {
       const child = spawn(argv[0], argv.slice(1), {

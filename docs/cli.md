@@ -66,6 +66,17 @@ Inject secrets directly into a child process's RAM environment (`process.env`) w
 secretvault run --secret OPENAI_API_KEY -- npx -y @example/mcp-server
 ```
 
+### Env-Name Mapping (`--env`)
+
+Secret names are stored canonically lowercase (`deepseek_api_key`), but tools conventionally read UPPER_CASE env vars (`DEEPSEEK_API_KEY`). `--env` maps the stored secret onto any env var name for the child process only:
+
+```bash
+# Child sees DEEPSEEK_API_KEY=<decrypted value>; nothing is exported to your shell.
+secretvault run --secret deepseek_api_key --env DEEPSEEK_API_KEY -- mcode
+```
+
+Without `--env`, the injected env var name equals the secret name exactly as typed (lookup is case-insensitive server-side). This is the recommended replacement for `export DEEPSEEK_API_KEY="sk-****1234"` lines in `~/.bashrc` — dotfiles and history only ever contain the secret *name*, never the value.
+
 ### Security Guarantees
 - 🧠 **RAM-Only Lifetime**: Decrypted secrets exist solely inside the child process RAM while executing.
 - 🛡️ **No Command-Line Leak**: Secrets are passed via environment variables, keeping them hidden from `/proc/<pid>/cmdline` and `ps`.

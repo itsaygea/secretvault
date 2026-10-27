@@ -45,6 +45,21 @@ describe("runner: substitution decision (SV-AUD-007) — unit", () => {
     const { argv } = buildChildSpawn("API_KEY", MARKER, ["$API_KEY", "%API_KEY%"], true);
     expect(argv).toEqual([MARKER, MARKER]);
   });
+
+  it("maps the secret onto a caller-chosen env name via envKey", () => {
+    // Secrets are canonically lowercase in the vault; --env exists to map them
+    // onto conventional UPPER_CASE env names consumed by child tools.
+    const { env, argv } = buildChildSpawn("deepseek_api_key", MARKER, cmdArgs, false, "DEEPSEEK_API_KEY");
+    expect(env.DEEPSEEK_API_KEY).toBe(MARKER);
+    expect(env.deepseek_api_key).toBeUndefined();
+    expect(argv).toEqual(cmdArgs);
+    expect(argv.join(" ")).not.toContain(MARKER);
+  });
+
+  it("defaults the env key to the secret name when envKey is omitted", () => {
+    const { env } = buildChildSpawn("API_KEY", MARKER, cmdArgs, false);
+    expect(env.API_KEY).toBe(MARKER);
+  });
 });
 
 let vault: http.Server;
