@@ -1,3 +1,4 @@
+import { readFileSync, statSync } from "node:fs";
 import { createClient } from "@supabase/supabase-js";
 import {
   encryptSecret,
@@ -331,7 +332,6 @@ async function failCheckpoint(
 // stdin, so they never appear in process arguments or the environment.
 
 function readKeyFile(path: string): Buffer {
-  const { readFileSync, statSync } = require("node:fs") as typeof import("node:fs");
   const stats = statSync(path);
   if (process.platform !== "win32" && (stats.mode & 0o077) !== 0) {
     throw new Error(`Refusing key file ${path}: permissions too permissive (expected 0600).`);
@@ -342,7 +342,6 @@ function readKeyFile(path: string): Buffer {
 }
 
 function readKeyStdin(prompt: string): Buffer {
-  const { readFileSync } = require("node:fs") as typeof import("node:fs");
   // TTY-less / piped: read all of stdin once. In an interactive TTY the operator
   // is expected to pipe the key (e.g. `cat old.key | secretvault rotate-master-key`).
   process.stderr.write(`${prompt}: `);

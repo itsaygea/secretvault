@@ -11,7 +11,8 @@ if (arg === "-i" || arg === "--interactive" || arg === "interactive" || (arg ===
 
 if (arg === "run") {
   await handleRunCli();
-  process.exit(0);
+  // Honor the child's exit code recorded by the runner (scripting contract).
+  process.exit(process.exitCode ?? 0);
 }
 
 if (arg === "setup") {
@@ -23,25 +24,25 @@ if (arg === "setup") {
 if (arg === "update" || arg === "upgrade") {
   const { handleUpdateCli } = await import("./cli/update.js");
   await handleUpdateCli();
-  process.exit(0);
+  process.exit(process.exitCode ?? 0);
 }
 
 if (arg === "secret") {
   const { handleSecretCli } = await import("./cli/secret.js");
   await handleSecretCli();
-  process.exit(0);
+  process.exit(process.exitCode ?? 0);
 }
 
 if (arg === "rotate-master-key") {
   const { handleRotateMasterKeyCli } = await import("./cli/rotateKey.js");
   await handleRotateMasterKeyCli();
-  process.exit(0);
+  process.exit(process.exitCode ?? 0);
 }
 
 if (arg === "migrate-envelopes") {
   const { handleMigrateEnvelopesCli } = await import("./cli/migrateEnvelopes.js");
   await handleMigrateEnvelopesCli();
-  process.exit(0);
+  process.exit(process.exitCode ?? 0);
 }
 
 if (arg === "--help" || arg === "-h" || arg === "help") {
@@ -164,6 +165,7 @@ import {
   effectiveHost,
   effectiveOrigin,
   plaintextStartupError,
+  tlsConfigError,
 } from "./transportSecurity.js";
 import {
   API_VERSION,
@@ -253,10 +255,8 @@ initCursorKey(masterKey);
 // default implementation logs to stderr so failures are never silent. A
 // rolling in-memory counter escalates repeated denials and reveal bursts.
 const denialWindow = new Map<string, { count: number; first: number }>();
-const revealWindow = new Map<string, { count: number; first: number }>();
 const WINDOW_MS = 60_000;
 const DENIAL_THRESHOLD = 20;
-const REVEAL_THRESHOLD = 50;
 
 function bumpWindow(window: Map<string, { count: number; first: number }>, key: string, threshold: number, kind: "repeated_denials" | "suspicious_activity", detail: string): void {
   const now = Date.now();
@@ -527,10 +527,12 @@ async function handleStreamableHttpRequest(req: IncomingMessage, res: ServerResp
     }
 
     // New session: only valid for POST with initialize request
+    let parsedBody: unknown;
     if (req.method === "POST") {
       let body: unknown;
       try {
         body = await parseRequestBody(req);
+        parsedBody = body;
       } catch (err) {
         const status = err instanceof Error && err.message === "Payload too large" ? 413 : 400;
         const message = status === 413 ? "Payload too large (max 1MB)" : "Invalid JSON body";
@@ -583,9 +585,27 @@ async function handleStreamableHttpRequest(req: IncomingMessage, res: ServerResp
       }
     }
 
-    // No valid session and not an initialize request
+    // No valid session and not an initialize request. Echo the request's own
+    // id when we have one: with id:null, mcp-remote cannot correlate the error
+    // to the client's request and never answers it (agy's server/discover hang,
+    // docs/agy-mcp-compat.md). server/discover gets -32601 (Method not found)
+    // so a client can fall back to initialize.
+    const rawId = parsedBody && typeof parsedBody === "object" && "id" in parsedBody
+      ? (parsedBody as { id?: unknown }).id
+      : null;
+    const requestId = typeof rawId === "string" || typeof rawId === "number" ? rawId : null;
+    const requestMethod = parsedBody && typeof parsedBody === "object" && "method" in parsedBody
+      ? (parsedBody as { method?: unknown }).method
+      : undefined;
     res.writeHead(400, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Bad Request: No valid session ID provided" }, id: null }));
+    res.end(JSON.stringify({
+      jsonrpc: "2.0",
+      error: {
+        code: requestMethod === "server/discover" ? -32601 : -32000,
+        message: "Bad Request: No valid session ID provided",
+      },
+      id: requestId,
+    }));
   } catch (err) {
     console.error(`[streamable-http] error: ${err}`);
     if (!res.headersSent) {
@@ -1291,7 +1311,7 @@ async function handleApiRoute(req: IncomingMessage, res: ServerResponse, url: UR
 // ── CORS helper ──────────────────────────────────────────────────────
 function setCORSHeaders(req: IncomingMessage, res: ServerResponse): void {
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "Content-Type, mcp-session-id, Authorization, X-Request-ID, X-SecretVault-StepUp, X-SecretVault-Client-Id");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, mcp-session-id, Authorization, X-Request-ID, X-SecretVault-StepUp, X-SecretVault-Client-Id, X-SecretVault-Reauth");
   res.setHeader("Access-Control-Expose-Headers", "X-Request-ID");
 
   if (!ALLOWED_ORIGINS) {
@@ -1599,7 +1619,12 @@ if (process.env.NODE_ENV !== "test") {
   // SV-020: refuse to start a production plaintext listener on a non-loopback
   // interface. The default bind is loopback; external exposure must go through
   // a TLS-terminating reverse proxy or native cert files.
-  const startupError = plaintextStartupError(isHttps);
+  const startupError = tlsConfigError(
+    tlsCertPath,
+    tlsKeyPath,
+    tlsCertPath ? existsSync(tlsCertPath) : false,
+    tlsKeyPath ? existsSync(tlsKeyPath) : false,
+  ) ?? plaintextStartupError(isHttps);
   if (startupError) {
     console.error(`ERROR: ${startupError}`);
     process.exit(1);

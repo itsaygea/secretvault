@@ -116,7 +116,9 @@ export async function loadClients({ reset = true, direction = "current" } = {}) 
   updateDocsSnippets();
 
   if (data.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color: var(--text-muted);">No matching client applications. Click "+ Register Client App" to create one.</td></tr>`;
+    tbody.innerHTML = clientView.search
+      ? `<tr><td colspan="5" style="text-align:center; color: var(--text-muted);">No matching client applications. Clear your search to see all clients.</td></tr>`
+      : `<tr><td colspan="5" style="text-align:center; color: var(--text-muted);">No client applications yet. Click "+ Register Client App" to create one.</td></tr>`;
     renderClientsPagination(0);
     return;
   }

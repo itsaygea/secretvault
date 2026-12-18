@@ -10,6 +10,7 @@ import {
   isLoopback,
   plaintextStartupError,
   publishHost,
+  tlsConfigError,
   securityHeaders,
 } from "./transportSecurity.js";
 
@@ -168,5 +169,26 @@ describe("transport security — production plaintext refusal (SV-020 / SV-AUD-0
     process.env.SECRETVAULT_ALLOW_PLAINTEXT_EXTERNAL = "1";
     process.env.SECRETVAULT_ALLOW_PLAINTEXT_EXTERNAL_CONFIRM = ALLOW_PLAINTEXT_EXTERNAL_CONFIRM;
     expect(plaintextStartupError(false)).toBeNull();
+  });
+});
+
+describe("transport security — native TLS configuration fail-closed", () => {
+  it("allows no TLS env (proxy-terminated topology)", () => {
+    expect(tlsConfigError(undefined, undefined, false, false)).toBeNull();
+  });
+
+  it("allows a complete, existing pair", () => {
+    expect(tlsConfigError("/cert.pem", "/key.pem", true, true)).toBeNull();
+  });
+
+  it("refuses a half-configured pair", () => {
+    expect(tlsConfigError("/cert.pem", undefined, true, false)).toMatch(/must be set together/);
+    expect(tlsConfigError(undefined, "/key.pem", false, true)).toMatch(/must be set together/);
+  });
+
+  it("refuses missing files instead of silently downgrading to plaintext", () => {
+    expect(tlsConfigError("/missing-cert.pem", "/missing-key.pem", false, false)).toMatch(/Refusing to start/);
+    expect(tlsConfigError("/missing-cert.pem", "/key.pem", false, true)).toMatch(/certificate file does not exist/);
+    expect(tlsConfigError("/cert.pem", "/missing-key.pem", true, false)).toMatch(/key file does not exist/);
   });
 });

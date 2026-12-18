@@ -354,7 +354,7 @@ export async function handleUpdateProfile(
 
   const { data: existing } = await supabase
     .from("service_profiles")
-    .select("id, name, target_url, auth_method, allow_private_network")
+    .select("id, name, target_url, auth_method, user_secret_name, pass_secret_name, header_name, cookie_name, allow_private_network, allowed_methods, allowed_path_prefixes")
     .eq("id", profileId)
     .eq("user_id", userId)
     .single();

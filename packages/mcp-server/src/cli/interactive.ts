@@ -114,14 +114,14 @@ async function rotateSecretInteractive(rl: readline.Interface, serverUrl: string
   let res = await fetch(`${serverUrl}/v1/secrets/${encodeURIComponent(name)}/rotate`, {
     method: "POST",
     headers,
-    body: JSON.stringify({ value }),
+    body: JSON.stringify({ new_value: value }),
   }).catch(() => null);
 
   if (!res || !res.ok) {
     res = await fetch(`${serverUrl}/api/secrets/${encodeURIComponent(name)}/rotate`, {
       method: "POST",
       headers,
-      body: JSON.stringify({ value }),
+      body: JSON.stringify({ new_value: value }),
     }).catch(() => null);
   }
 

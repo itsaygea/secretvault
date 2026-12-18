@@ -78,6 +78,34 @@ These are targets, not guarantees. We will keep reporters informed of progress.
   public disclosure; we will honor a reporter's wish to disclose earlier if a
   patch is available and deployed.
 
+## Dependency update policy
+
+Dependencies are triaged by updating, not by pinning scanner noise away.
+
+- **Cadence.** Dependabot (`.github/dependabot.yml`) opens weekly PRs: npm
+  minor/patch grouped, npm majors as individual PRs, GitHub Actions (SHA-pin
+  bumps, reviewed with their version comments), and Docker base-image digests.
+  GitHub Dependabot/vulnerability alerts and automated security fixes are
+  enabled on the repository.
+- **Gates.** CI runs `npm audit --omit=dev --audit-level=high` and Trivy
+  HIGH/CRITICAL gates on the repo and the container image. A red gate means
+  "update or formally accept the risk" — see below.
+- **Accepted risk.** Suppression requires an entry in `.trivyignore` **and** a
+  matching owner/rationale/scope/expiration entry in
+  `.github/trivy/accepted-risk.yml`; the gate self-test fails on unannotated
+  or expired suppressions. As of 2026-12-17 there are no accepted risks and
+  `npm audit` is clean; the outstanding major-version upgrades
+  (`@simplewebauthn/server`, `bcryptjs`, `ipaddr.js`, `otplib`, `typescript`,
+  `@types/node`) are deliberate deferrals proposed individually by Dependabot.
+- **Exact pins.** The one deliberate exact third-party pin, `mcp-remote`
+  (SV-AUD-012: the generated launcher runs with the client key, so it must
+  never resolve a mutable "latest" at runtime), is kept in sync across
+  `packages/mcp-server/package.json`, the `MCP_REMOTE_VERSION` constant in
+  `packages/mcp-server/src/cli/setup.ts`, and the lockfile — enforced by
+  `mcpRemotePin.test.ts`. Bumping it is a reviewed change (changelog audit +
+  `--header`/`--header-file` probe evidence), not a reflex; see
+  `docs/mcp-remote-stale-pin.md` for why the previous pin rotted.
+
 ## Supported versions
 
 Only the latest released version of SecretVault receives security fixes.

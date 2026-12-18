@@ -10,6 +10,7 @@ import { getProfileForProxy } from "./serviceProfiles.js";
 import type { Principal } from "./authz.js";
 import { buildProxyTargetUrl, containsSensitiveValue, isProxyPathAllowed, sanitizeRequestHeaders, sanitizeResponseHeaders, validateResolvedTarget, createSensitiveValueSet } from "./proxyPolicy.js";
 import { finishAuditEvent, recordAuditEvent, startCriticalAuditEvent } from "./audit.js";
+import { parseTrustedProxies, resolveClientIp } from "./rateLimit.js";
 import { buildUpstreamErrorEnvelope, getRequestId, writeErrorResponse } from "./httpContract.js";
 
 const PROXY_BODY_LIMIT = 10 * 1024 * 1024;
@@ -43,9 +44,12 @@ function decodeResponseForScan(body: Buffer, encoding: string | string[] | undef
   const normalized = Array.isArray(encoding) ? encoding.join(",") : encoding;
   const value = normalized?.trim().toLowerCase();
   if (!value || value === "identity") return body;
-  if (value === "gzip" || value === "x-gzip") return gunzipSync(body);
-  if (value === "br") return brotliDecompressSync(body);
-  if (value === "deflate") return inflateSync(body);
+  // Cap decompressed output at the same bound as the compressed input: a
+  // hostile upstream must not be able to zip-bomb the event loop (sync zlib).
+  // Overflow throws and the caller treats the response as unscannable (502).
+  if (value === "gzip" || value === "x-gzip") return gunzipSync(body, { maxOutputLength: PROXY_BODY_LIMIT });
+  if (value === "br") return brotliDecompressSync(body, { maxOutputLength: PROXY_BODY_LIMIT });
+  if (value === "deflate") return inflateSync(body, { maxOutputLength: PROXY_BODY_LIMIT });
   throw new Error("unsupported upstream content encoding");
 }
 
@@ -88,14 +92,14 @@ export function destroyProxyAgents(): void {
 
 // ── Helper ──────────────────────────────────────────────────────────
 
+// Audit IPs go through the same trusted-proxy resolution as rate limiting:
+// X-Forwarded-For is only honored from configured trusted proxies, never
+// blindly trusted from any client (which would spoof the audit trail).
+const TRUSTED_PROXY_CONFIG = parseTrustedProxies(process.env.SECRETVAULT_TRUSTED_PROXIES);
+
 function extractIp(req: IncomingMessage): string | null {
-  const fwd = req.headers["x-forwarded-for"];
-  if (typeof fwd === "string" && fwd.length > 0) {
-    const first = fwd.split(",")[0]?.trim();
-    if (first) return first.slice(0, 64);
-  }
-  if (req.socket?.remoteAddress) return req.socket.remoteAddress.slice(0, 64);
-  return null;
+  const ip = resolveClientIp(req, TRUSTED_PROXY_CONFIG);
+  return ip ? ip.slice(0, 64) : null;
 }
 
 function buildLookup(resolved: { address: string; family: 4 | 6 }) {

@@ -1,8 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@secretvault/shared";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { encryptSecret, maskSecret, generatePrefixSuffix, validateSecretName, canonicalName } from "@secretvault/shared";
+import { encryptSecret, maskSecret, generatePrefixSuffix, validateSecretName, canonicalName, ENCRYPTION_PURPOSE, buildContextAad } from "@secretvault/shared";
 import { safeResponse } from "../safeResponse.js";
 import { hasScope, type Principal } from "../authz.js";
 import { finishAuditEvent, recordAuditEvent, startCriticalAuditEvent } from "../audit.js";
@@ -63,12 +64,19 @@ export function registerCreateSecret(server: McpServer, supabase: SupabaseClient
     }
 
     try {
-      // Encrypt the value
-      const { encrypted } = await encryptSecret(value, masterKey);
+      // SV-AUD-005: generate the record id before encryption and bind the
+      // ciphertext to (userId, secretId) via AAD, exactly like the REST path
+      // (createSecretValidated) — every reader decrypts with that AAD.
+      const secretId = randomUUID();
+      const { encrypted } = await encryptSecret(value, masterKey, {
+        purpose: ENCRYPTION_PURPOSE.SECRET,
+        aad: buildContextAad(ENCRYPTION_PURPOSE.SECRET, { userId, recordId: secretId }),
+      });
       const masked = maskSecret(value);
       const { prefix, suffix } = generatePrefixSuffix(value);
 
       const { error } = await supabase.from("secrets").insert({
+        id: secretId,
         name,
         display_name: displayName,
         environment,

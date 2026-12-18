@@ -120,6 +120,27 @@ export function plaintextStartupError(nativeTls: boolean): string | null {
   );
 }
 
+/**
+ * Fail closed when the operator configured native TLS env vars but the pair
+ * is incomplete or the files are missing: silently downgrading to plaintext
+ * would expose credentials on a deployment that believed it had TLS.
+ */
+export function tlsConfigError(
+  certPath: string | undefined,
+  keyPath: string | undefined,
+  certExists: boolean,
+  keyExists: boolean,
+): string | null {
+  if (!certPath && !keyPath) return null;
+  if (!certPath || !keyPath) {
+    return "Refusing to start: SECRETVAULT_TLS_CERT and SECRETVAULT_TLS_KEY must be set together for native TLS (only one is configured).";
+  }
+  if (!certExists || !keyExists) {
+    return `Refusing to start: configured TLS ${!certExists && !keyExists ? "certificate and key files do not exist" : !certExists ? "certificate file does not exist" : "key file does not exist"} (${certPath}, ${keyPath}). Fix the paths or unset SECRETVAULT_TLS_CERT/SECRETVAULT_TLS_KEY to run behind a TLS-terminating proxy.`;
+  }
+  return null;
+}
+
 const HSTS_MAX_AGE = 31_536_000; // 1 year
 const HSTS_HEADER = `max-age=${HSTS_MAX_AGE}; includeSubDomains`;
 

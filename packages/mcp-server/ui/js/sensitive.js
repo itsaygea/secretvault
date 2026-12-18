@@ -42,11 +42,34 @@ export function clearSensitiveDom() {
   clearSensitiveState();
 }
 
+/**
+ * Hide-time clearing scoped to already-revealed material only. Switching to
+ * another tab/window (e.g. a password manager) mid-use must not wipe
+ * in-progress create/rotate forms or half-typed TOTP/step-up entry — those
+ * are the user's own input, not revealed secrets. Full clearing still runs
+ * when the page itself is going away (pagehide/beforeunload).
+ */
+export function clearRevealSensitiveState() {
+  for (const id of ["reveal-modal-input", "created-client-key"]) {
+    const el = document.getElementById(id);
+    if (el) el.value = "";
+  }
+  setState({
+    currentRevealedKey: "",
+    stepUpToken: "",
+    pendingStepUpResource: "",
+    pendingRevealSecretName: null,
+    pendingRevealClientId: null,
+    pendingRegenerateClientId: "",
+    pendingRegenerateAppName: "",
+  });
+}
+
 export function setupSensitiveCleanup() {
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) clearSensitiveDom();
+    if (document.hidden) clearRevealSensitiveState();
   });
   window.addEventListener("beforeunload", () => clearSensitiveState());
   window.addEventListener("pagehide", () => clearSensitiveDom());
-  window.addEventListener("popstate", () => clearSensitiveDom());
+  window.addEventListener("popstate", () => clearRevealSensitiveState());
 }

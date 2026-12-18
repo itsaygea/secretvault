@@ -236,7 +236,11 @@ export function openRevealModal(title, desc, label, value, isClientKey = false) 
 
   const interval = setInterval(() => {
     secondsLeft--;
-    if (timerBadge) timerBadge.textContent = `Auto-closing in ${secondsLeft}s`;
+    // Only announce milestones to assistive tech (the badge is aria-live);
+    // updating the live text every second chatters over the reveal content.
+    if (timerBadge && (secondsLeft === 5 || secondsLeft <= 0)) {
+      timerBadge.textContent = secondsLeft > 0 ? `Auto-closing in ${secondsLeft} seconds` : "Auto-closing now";
+    }
     if (secondsLeft <= 0) {
       clearInterval(interval);
       setState({ revealTimerInterval: null, currentRevealedKey: "" });
@@ -259,7 +263,9 @@ export function promptConfirmAction(title, message, confirmBtnText, onConfirm) {
     closeModal("modal-confirm-action");
     onConfirm();
   };
-  openModal("modal-confirm-action", { focusSelector: "#confirm-modal-submit-btn" });
+  // Focus Cancel, never the destructive button: a stray Enter/Space must not
+  // be able to confirm deletion of secrets/users/clients/profiles.
+  openModal("modal-confirm-action", { focusSelector: 'button[data-action="close-modal"]' });
 }
 
 /**
@@ -269,7 +275,19 @@ export function promptConfirmAction(title, message, confirmBtnText, onConfirm) {
  *
  * Installed once at app boot.
  */
+const BACKDROP_CLICK_EXEMPT = new Set(["modal-reveal-value", "modal-backup-codes", "modal-stepup", "modal-totp"]);
+
 export function setupDialogKeyboard() {
+  // Clicking the backdrop itself (not the dialog card) dismisses ordinary
+  // dialogs; security-flow modals (reveal/backup/step-up/TOTP) require an
+  // explicit button so a stray click cannot strand a one-time secret flow.
+  document.addEventListener("click", (event) => {
+    if (stack.length === 0) return;
+    const top = stack[stack.length - 1];
+    if (event.target === top.overlay && !BACKDROP_CLICK_EXEMPT.has(top.overlay.id)) {
+      closeModal(top.overlay);
+    }
+  });
   document.addEventListener("keydown", (event) => {
     if (stack.length === 0) return;
     const top = stack[stack.length - 1];

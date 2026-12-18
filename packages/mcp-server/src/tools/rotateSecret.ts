@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@secretvault/shared";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { encryptSecret, maskSecret, generatePrefixSuffix, canonicalName } from "@secretvault/shared";
+import { encryptSecret, maskSecret, generatePrefixSuffix, canonicalName, ENCRYPTION_PURPOSE, buildContextAad } from "@secretvault/shared";
 import { safeResponse } from "../safeResponse.js";
 import { hasScope, type Principal } from "../authz.js";
 import { finishAuditEvent, recordAuditEvent, startCriticalAuditEvent } from "../audit.js";
@@ -32,7 +32,7 @@ export function registerRotateSecret(server: McpServer, supabase: SupabaseClient
     // Find existing secret
     let findQuery = supabase
       .from("secrets")
-      .select("id, display_name")
+      .select("id, display_name, user_id")
       .eq("name", name);
 
     if (!(principal.credentialType === "session" && principal.isAdmin)) {
@@ -58,8 +58,14 @@ export function registerRotateSecret(server: McpServer, supabase: SupabaseClient
     }
 
     try {
-      // Encrypt new value
-      const { encrypted } = await encryptSecret(new_value, masterKey);
+      // SV-AUD-005: re-encrypt bound to the existing record (owner, id) via
+      // AAD, matching createSecretValidated/handleRotateSecret — a bare
+      // encryption would make the row undecryptable for every reader. The
+      // owner may differ from the caller for session-admin rotations.
+      const { encrypted } = await encryptSecret(new_value, masterKey, {
+        purpose: ENCRYPTION_PURPOSE.SECRET,
+        aad: buildContextAad(ENCRYPTION_PURPOSE.SECRET, { userId: existing.user_id ?? userId, recordId: existing.id }),
+      });
       const masked = maskSecret(new_value);
       const { prefix, suffix } = generatePrefixSuffix(new_value);
 

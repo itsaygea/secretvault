@@ -226,6 +226,13 @@ document.addEventListener("input", (event) => {
     boxes[boxes.indexOf(box) + 1].focus();
   }
   updateTotpHiddenInput(container);
+
+  // Typing the final digit completes the code just like pasting does.
+  if (boxes.length === 6 && boxes.every((b) => b.value)) {
+    const parentModal = container.closest(".modal");
+    const submitBtn = parentModal?.querySelector('[data-action="verify-stepup-totp"], [data-action="verify-totp-setup"]');
+    if (submitBtn && !submitBtn.disabled) submitBtn.click();
+  }
 });
 
 document.addEventListener("keydown", (event) => {

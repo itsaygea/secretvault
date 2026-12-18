@@ -25,4 +25,4 @@ export {
   type EncryptionPurpose,
 } from "./crypto.js";
 
-export { canonicalName, extractPrefix, validateSecretName } from "./naming.js";
+export { canonicalName, extractPrefix, validateSecretName, InvalidSecretNameError } from "./naming.js";

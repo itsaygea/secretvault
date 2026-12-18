@@ -4,6 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="theme-color" content="#090d16">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🔐</text></svg>">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <title>SecretVault — Credential & Security Control</title>
@@ -366,7 +367,7 @@
       box-shadow: 0 0 0 4px rgba(6, 182, 212, 0.25);
     }
     .btn-primary {
-      background: linear-gradient(135deg, var(--accent-cyan), #0284c7); color: #fff;
+      background: linear-gradient(135deg, var(--accent-cyan), #0369a1); color: #fff;
       box-shadow: 0 4px 14px rgba(6, 182, 212, 0.3);
     }
     .btn-primary:hover { opacity: 0.92; transform: translateY(-1px); }
@@ -753,6 +754,7 @@
 
   <!-- Authenticated Dashboard -->
   <main id="dashboard-view" style="display: none;">
+    <h1 class="sr-only">SecretVault Dashboard</h1>
     
     <!-- View 1: Secrets -->
     <div id="panel-secrets" class="view-panel active" role="tabpanel" aria-labelledby="tab-secrets" tabindex="0">
@@ -919,7 +921,7 @@
 
       <!-- Settings Sub-Panel 1: 2FA & Passkey (security) -->
       <div id="setpanel-security" class="settings-subpanel" role="tabpanel" aria-labelledby="subnav-security" tabindex="0">
-        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(400px, 1fr)); gap: 1.5rem;">
+        <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(min(400px, 100%), 1fr)); gap: 1.5rem;">
           <!-- Hardware Passkeys Card -->
           <div class="card" style="margin-bottom: 0;">
             <div class="card-header">

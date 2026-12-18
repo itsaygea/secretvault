@@ -24,6 +24,21 @@ describe("mcp-remote version pinning (SV-AUD-012)", () => {
     expect(setupSrc).toMatch(/spawn\("npx", \["-y",\s*\$\{JSON\.stringify\(MCP_REMOTE_SPEC\)\}/);
   });
 
+  it("keeps package.json and the lockfile in sync with the constant (SV-AUD-012)", () => {
+    const version = /MCP_REMOTE_VERSION\s*=\s*"([\d.]+)"/.exec(setupSrc)?.[1];
+    expect(version).toBeTruthy();
+    const pkg = JSON.parse(readFileSync(resolve(import.meta.dirname, "..", "package.json"), "utf8"));
+    expect(pkg.dependencies["mcp-remote"]).toBe(version);
+    const lock = JSON.parse(readFileSync(resolve(import.meta.dirname, "..", "..", "..", "package-lock.json"), "utf8"));
+    expect(lock.packages["packages/mcp-server"].dependencies["mcp-remote"]).toBe(version);
+    // Resolved entry may be hoisted (node_modules/mcp-remote) or nested under
+    // the workspace (packages/mcp-server/node_modules/mcp-remote) depending
+    // on npm's layout for the starting tree — either must resolve the pin.
+    const resolved = lock.packages["node_modules/mcp-remote"]
+      ?? lock.packages["packages/mcp-server/node_modules/mcp-remote"];
+    expect(resolved?.version).toBe(version);
+  });
+
   it("does not emit an unpinned 'npx -y mcp-remote ' anywhere", () => {
     // Any remaining bare `mcp-remote` (no @version) in an npx invocation is a pinning leak.
     expect(setupSrc).not.toMatch(/npx\s+-y\s+"?mcp-remote"?(?!@)/);

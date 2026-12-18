@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { constants as osConstants } from "node:os";
 import http from "node:http";
 import https from "node:https";
 
@@ -21,7 +22,23 @@ export function buildChildSpawn(
   envKey?: string,
 ): { env: NodeJS.ProcessEnv; argv: string[] } {
   const injectKey = envKey || secretName;
-  const env: NodeJS.ProcessEnv = { ...process.env, [injectKey]: secretValue };
+  // The child receives the caller's environment minus SecretVault's own
+  // server-side credentials: `run` can execute in-process (interactive menu),
+  // where MASTER_KEY / service-role secrets must never leak into arbitrary
+  // child commands. The injected secret is the only credential added.
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (
+      key === "SECRETVAULT_MASTER_KEY" ||
+      key === "SECRETVAULT_SUPABASE_SERVICE_KEY" ||
+      key === "SECRETVAULT_UI_PASSWORD" ||
+      key === "SECRETVAULT_CLIENT_KEY" ||
+      key.endsWith("_SERVICE_KEY") ||
+      key === "NPM_TOKEN"
+    ) continue;
+    env[key] = value;
+  }
+  env[injectKey] = secretValue;
   const argv = allowArgSubstitution
     ? cmdArgs.map(arg => arg.replace(`$${injectKey}`, secretValue).replace(`%${injectKey}%`, secretValue))
     : cmdArgs;
@@ -138,8 +155,10 @@ export async function handleRunCli(): Promise<void> {
         env,
       });
 
-      child.on("exit", (code) => {
-        process.exitCode = code ?? 0;
+      child.on("exit", (code, signal) => {
+        // Preserve the child's exit status for scripting: real code passes
+        // through; death by signal maps to the shell convention 128+signo.
+        process.exitCode = code ?? (signal ? 128 + (osConstants.signals[signal] ?? 1) : 1);
         resolve();
       });
 

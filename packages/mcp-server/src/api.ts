@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@secretvault/shared";
-import { encryptSecret, decryptSecret, maskSecret, generatePrefixSuffix, validateSecretName, canonicalName, ENCRYPTION_PURPOSE, buildContextAad } from "@secretvault/shared";
+import { encryptSecret, decryptSecret, maskSecret, generatePrefixSuffix, validateSecretName, InvalidSecretNameError, canonicalName, ENCRYPTION_PURPOSE, buildContextAad } from "@secretvault/shared";
 import { authenticateUser, authenticateLinkingKey } from "./users.js";
 import { verifyStepUpToken } from "./stepup.js";
 import { normalizeScopes, type Principal } from "./authz.js";
@@ -313,6 +313,7 @@ export async function handleCreateSecret(
     return await createSecretValidated(supabase, masterKey, displayName, value, environment, tags, userId, clientId, actorUsername);
   } catch (err) {
     if (err instanceof ValidationError) return validationErrorResponse(err);
+    if (err instanceof InvalidSecretNameError) return validationErrorResponse(new ValidationError(err.message));
     throw err;
   }
 }

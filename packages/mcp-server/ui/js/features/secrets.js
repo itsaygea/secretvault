@@ -54,7 +54,10 @@ function renderSecretsPagination(itemCount) {
 
 function renderSecretsTable(secrets, tbody) {
   if (!Array.isArray(secrets) || secrets.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="5" style="text-align:center; color: var(--text-muted);">No matching secrets. Click "+ Add New Secret" to create one.</td></tr>`;
+    const filtered = Boolean(secretView.search) || secretView.environment !== "all";
+    tbody.innerHTML = filtered
+      ? `<tr><td colspan="5" style="text-align:center; color: var(--text-muted);">No secrets match your search or filters. Clear the search or environment filter to see all secrets.</td></tr>`
+      : `<tr><td colspan="5" style="text-align:center; color: var(--text-muted);">No secrets yet. Click "+ Add New Secret" to create one.</td></tr>`;
     return;
   }
   tbody.innerHTML = secrets

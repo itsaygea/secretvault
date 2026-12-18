@@ -1,0 +1,81 @@
+# Dependabot configuration — SecretVault dependency/update triage.
+#
+# Why this exists (2026-12-17, docs/mcp-remote-stale-pin.md): mcp-remote was
+# exact-pinned to 0.1.38 in 2026-07-29 (then latest, SV-AUD-012) and never
+# revisited, so it silently rotted for five months while 40+ releases shipped
+# and a --header-file bug went unnoticed. The pin itself is the policy
+# (launcher runs with the client key; never resolve "latest" at runtime), but
+# a pin without a cadence is just future staleness. These weekly PRs are the
+# cadence. Scanner/scan noise is triaged by updating, or by a documented
+# accepted-risk entry (.trivyignore + .github/trivy/accepted-risk.yml with
+# owner/rationale/expiration) — never by reflexively pinning an old version to
+# make a notification go away.
+#
+# mcp-remote is grouped alone: Dependabot updates the exact spec in
+# packages/mcp-server/package.json and the lockfile, but NOT the
+# MCP_REMOTE_VERSION constant in packages/mcp-server/src/cli/setup.ts.
+# Before merging an mcp-remote bump PR, mirror the new version into that
+# constant (mcpRemotePin.test.ts fails CI until both agree) and re-run the
+# --header / --header-file / server-discover probe evidence from
+# docs/mcp-remote-stale-pin.md.
+#
+# GitHub Actions are SHA-pinned (scripts/check-workflow-pins.mjs enforces it):
+# Dependabot PRs update the SHA and its "# vX.Y.Z" comment together — review
+# that both moved. The tree is mirrored to Gitea, where Dependabot does not
+# run; GitHub remains the update source.
+
+version: 2
+updates:
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 6
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "chore(deps): "
+    groups:
+      mcp-remote:
+        patterns:
+          - "mcp-remote"
+      npm-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
+      npm-major:
+        patterns:
+          - "*"
+        update-types:
+          - "major"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 4
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "chore(ci): "
+
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 2
+    labels:
+      - "dependencies"
+    commit-message:
+      prefix: "chore(deps): "

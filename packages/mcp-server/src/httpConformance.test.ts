@@ -162,6 +162,7 @@ const masterKey = Buffer.alloc(32, 7);
 const captured: { authorization?: string; trace?: string; path?: string; headers?: Record<string, string | string[] | undefined> } = {};
 
 const { requestListener, configureServerForTests } = await import("./index.js");
+const { handleCreateSecret } = await import("./api.js");
 
 let appServer: Server;
 let upstreamServer: Server;
@@ -385,6 +386,64 @@ describe("SecretVault public HTTP and MCP conformance", () => {
     });
     expect(underScoped.response.status).toBe(403);
     expect(underScoped.body.error.code).toBe(-32003);
+  });
+
+  it("rejects an invalid secret name with 400 VALIDATION_ERROR, not 500", async () => {
+    const result = await handleCreateSecret(
+      {} as any,
+      masterKey,
+      { name: "bad name!", value: "x" } as any,
+      "user-1",
+      null,
+      null,
+    );
+    expect(result.status).toBe(400);
+    expect((result.body as any).code).toBe("VALIDATION_ERROR");
+  });
+
+  it("answers a non-initialize POST without a session with the request's own id (agy server/discover)", async () => {
+    // agy opens with server/discover (id:1) instead of initialize. With id:null
+    // mcp-remote cannot correlate the error and never answers the client, so
+    // agy hangs forever (docs/agy-mcp-compat.md). Echo the request id;
+    // server/discover gets -32601 so clients can fall back to initialize.
+    const discover = await jsonRequest("/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${mainKey}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "server/discover", params: {} }),
+    });
+    expect(discover.response.status).toBe(400);
+    expect(discover.body.id).toBe(1);
+    expect(discover.body.error.code).toBe(-32601);
+
+    const toolsList = await jsonRequest("/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${mainKey}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list", params: {} }),
+    });
+    expect(toolsList.response.status).toBe(400);
+    expect(toolsList.body.id).toBe(7);
+    expect(toolsList.body.error.code).toBe(-32000);
+
+    // A request with no id at all still gets id:null (nothing to correlate).
+    const noId = await jsonRequest("/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        Authorization: `Bearer ${mainKey}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "tools/list", params: {} }),
+    });
+    expect(noId.response.status).toBe(400);
+    expect(noId.body.id).toBeNull();
   });
 
   it("initializes an authenticated MCP session through the public transport", async () => {

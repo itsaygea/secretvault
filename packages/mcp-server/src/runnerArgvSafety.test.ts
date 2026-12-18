@@ -60,6 +60,34 @@ describe("runner: substitution decision (SV-AUD-007) — unit", () => {
     const { env } = buildChildSpawn("API_KEY", MARKER, cmdArgs, false);
     expect(env.API_KEY).toBe(MARKER);
   });
+
+  it("scrubs SecretVault server credentials from the child environment", () => {
+    const saved = {
+      SECRETVAULT_MASTER_KEY: process.env.SECRETVAULT_MASTER_KEY,
+      SECRETVAULT_SUPABASE_SERVICE_KEY: process.env.SECRETVAULT_SUPABASE_SERVICE_KEY,
+      SECRETVAULT_CLIENT_KEY: process.env.SECRETVAULT_CLIENT_KEY,
+      CUSTOM_SERVICE_KEY: process.env.CUSTOM_SERVICE_KEY,
+      PATH: process.env.PATH,
+    };
+    process.env.SECRETVAULT_MASTER_KEY = "sentinel-master";
+    process.env.SECRETVAULT_SUPABASE_SERVICE_KEY = "sentinel-service";
+    process.env.SECRETVAULT_CLIENT_KEY = "sentinel-client";
+    process.env.CUSTOM_SERVICE_KEY = "sentinel-custom";
+    try {
+      const { env } = buildChildSpawn("API_KEY", MARKER, cmdArgs, false);
+      expect(env.SECRETVAULT_MASTER_KEY).toBeUndefined();
+      expect(env.SECRETVAULT_SUPABASE_SERVICE_KEY).toBeUndefined();
+      expect(env.SECRETVAULT_CLIENT_KEY).toBeUndefined();
+      expect(env.CUSTOM_SERVICE_KEY).toBeUndefined();
+      expect(env.PATH).toBe(saved.PATH);
+      expect(env.API_KEY).toBe(MARKER);
+    } finally {
+      for (const [key, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
 });
 
 let vault: http.Server;
@@ -118,6 +146,25 @@ describe("runner: no secrets in any process cmdline (SV-AUD-007) — process", (
       child.kill("SIGKILL");
     }
     expect(leaked).toBe(false);
+  }, 10000);
+
+  it("propagates the child exit code (scripting contract)", async () => {
+    const child = spawn(process.execPath, [
+      CLI_JS, "run", "--secret", "API_KEY",
+      "--", process.execPath, "-e", "process.exit(3)",
+    ], {
+      cwd: PKG_DIR,
+      env: {
+        ...process.env,
+        SECRETVAULT_URL: `http://127.0.0.1:${vaultPort}`,
+        SECRETVAULT_CLIENT_KEY: "sv-test-key",
+      },
+    });
+    const code = await new Promise<number | null>((resolve) => {
+      child.on("exit", (c) => resolve(c));
+      child.on("error", () => resolve(null));
+    });
+    expect(code).toBe(3);
   }, 10000);
 });
 

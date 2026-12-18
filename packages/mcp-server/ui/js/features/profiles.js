@@ -306,7 +306,19 @@ export function renderEditProfileAuthFields(method, selected = {}) {
     ? `<option value="">— Select a secret —</option>${secretOptions}`
     : `<option value="">— No secrets available —</option>`;
   const withSelected = (html, current) => {
-    return current ? html.replace(`value="${escapeHtml(current)}"`, `value="${escapeHtml(current)}" selected`) : html;
+    if (!current) return html;
+    const esc = escapeHtml(current);
+    if (html.includes(`value="${esc}"`)) {
+      return html.replace(`value="${esc}"`, `value="${esc}" selected`);
+    }
+    // The bound secret no longer exists (deleted/renamed): show it as a
+    // disabled selected placeholder instead of silently defaulting to the
+    // first option, which would rebind the profile to the wrong credential
+    // on Save.
+    return html.replace(
+      /(<option value="">[^<]*<\/option>)/,
+      `$1<option value="${esc}" selected disabled>(missing) ${esc}</option>`,
+    );
   };
 
   let fieldsHtml = "";

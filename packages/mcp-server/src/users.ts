@@ -64,7 +64,8 @@ export async function handleSetup(
   body: { setup_code?: string; username?: string; password?: string },
   tokenGenerator?: (userId: string) => string,
 ): Promise<{ status: number; body: unknown }> {
-  const { setup_code, username, password } = body;
+  const { setup_code, password } = body;
+  let { username } = body;
 
   if (!setup_code || !username || !password) {
     return { status: 400, body: { error: "setup_code, username, and password are required" } };
@@ -91,9 +92,9 @@ export async function handleSetup(
     return { status: 401, body: { error: "Invalid setup code" } };
   }
 
-  // Validate username
+  // Validate username (use the trimmed value everywhere below)
   try {
-    validateUsername(username);
+    username = validateUsername(username);
     validatePassword(password);
   } catch (err) {
     return validationErrorResponse(err);
@@ -425,13 +426,14 @@ export async function handleSelfRegister(
     return { status: 403, body: { error: "Public registration is currently closed by system administrator." } };
   }
 
-  const { username, password } = body;
+  const { password } = body;
+  let { username } = body;
   if (!username || !password) {
     return { status: 400, body: { error: "username and password are required" } };
   }
 
   try {
-    validateUsername(username);
+    username = validateUsername(username);
     validatePassword(password);
   } catch (err) {
     return validationErrorResponse(err);
@@ -502,11 +504,13 @@ export async function handleCreateUser(
   body: { username?: string; password?: string; is_admin?: boolean },
   actor?: { userId: string; username: string | null },
 ): Promise<{ status: number; body: unknown }> {
-  const { username, password, is_admin = false } = body;
+  const { password, is_admin = false } = body;
+  let { username } = body;
   if (!username || !password) return { status: 400, body: { error: "username and password are required" } };
 
   try {
-    validateUsername(username);
+    username = validateUsername(username);
+    validatePassword(password);
   } catch (err) {
     return validationErrorResponse(err);
   }
