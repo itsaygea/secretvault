@@ -379,6 +379,11 @@ function loadAssetCache(): { openapi: CachedAsset; ui: Map<string, CachedAsset> 
     scanDir(uiDir, "");
   }
 
+  // Browsers request /favicon.ico at the root by default; alias it to the
+  // brand PNG so the tab icon works even without following the <link> hint.
+  const favicon = ui.get("favicon.png");
+  if (favicon && !ui.has("favicon.ico")) ui.set("favicon.ico", favicon);
+
   return { openapi, ui };
 }
 

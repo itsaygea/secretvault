@@ -58,6 +58,15 @@ describe("server updater safety contract (SV-AUD-015)", () => {
     expect(executableLines).not.toMatch(/(?:cat|echo|printf)[^\n]*\.env/);
   });
 
+  it("re-applies the release when the checkout is already at the target commit", () => {
+    // A checkout can sit at the release commit while the running container
+    // was built from an older tree; the already-at path must still rebuild
+    // and verify readiness instead of exiting on the git state alone.
+    expect(script).toMatch(/deployment checkout is already at/);
+    expect(script).toMatch(/Self-heal \(mirrors the client updater's skip-path refresh\)/);
+    expect(script).toMatch(/deploy_release\n    ok "deployment re-applied and verified/);
+  });
+
   it("keeps Compose interpolation tied to the existing environment and verifies readiness", () => {
     expect(script).toMatch(/--env-file \"\$ENV_FILE\"/);
     expect(script).toMatch(/compose up -d --build/);

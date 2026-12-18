@@ -557,7 +557,22 @@ main() {
   local current_commit=""
   current_commit="$(git -C "$APP_DIR" rev-parse HEAD)"
   if [ "$current_commit" = "$RELEASE_REF" ]; then
-    ok "deployment is already at ${RELEASE_REF:0:12}…"
+    ok "deployment checkout is already at ${RELEASE_REF:0:12}…"
+    verify_compose_config || die "current Compose configuration is invalid; no update was attempted"
+    confirm_plan
+    if [ "$DRY_RUN" = true ]; then
+      ok "dry run complete; no files or containers were changed"
+      exit 0
+    fi
+    # Self-heal (mirrors the client updater's skip-path refresh): a checkout
+    # can sit at the release commit while the running container was built
+    # from an older tree (manual checkout/rsync without a rebuild). Re-apply
+    # is a cached, near-no-op build when nothing changed, and readiness is
+    # verified either way. No backup: neither checkout nor database changes.
+    acquire_lock
+    BACKUP_DIR="(already at release; no backup taken)"
+    deploy_release
+    ok "deployment re-applied and verified at ${RELEASE_REF:0:12}…"
     exit 0
   fi
 

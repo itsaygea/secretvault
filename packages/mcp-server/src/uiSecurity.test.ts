@@ -19,6 +19,17 @@ describe("Web UI Security, Stored XSS Remediation & CSP Enforcement", () => {
     expect(html).not.toMatch(/\s\bon(?:click|submit|change)=/i);
   });
 
+  it("ships the brand favicon and touch icon as UI assets linked from index.html", () => {
+    const html = readFileSync(resolve(uiDir, "index.html"), "utf8");
+    expect(html).toContain('rel="icon" type="image/png" href="favicon.png"');
+    expect(html).toContain('rel="apple-touch-icon" href="apple-touch-icon.png"');
+    const favicon = readFileSync(resolve(uiDir, "favicon.png"));
+    expect(favicon.length).toBeGreaterThan(1000);
+    // PNG signature
+    expect(favicon[0]).toBe(0x89);
+    expect(readFileSync(resolve(uiDir, "apple-touch-icon.png")).length).toBeGreaterThan(1000);
+  });
+
   it("verifies modules contain escapeHtml helper and apply it to dynamic DOM sinks", () => {
     const utilsPath = resolve(uiDir, "js", "utils.js");
     expect(existsSync(utilsPath)).toBe(true);
