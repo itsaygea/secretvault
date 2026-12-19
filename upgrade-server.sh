@@ -442,7 +442,10 @@ backup_all() {
 
 fetch_release() {
   notice "Fetching immutable release ${RELEASE_REF:0:12}…"
-  GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" fetch --no-tags --depth 1 "$UPDATE_REPOSITORY_URL" "$RELEASE_REF"
+  # Full fetch (no --depth): a depth-1 FETCH_HEAD has no parents locally, so
+  # fast-forward merging a merge-commit release fails as "unrelated
+  # histories", and the shallow fetch re-shallows a complete checkout.
+  GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" fetch --no-tags "$UPDATE_REPOSITORY_URL" "$RELEASE_REF"
   local fetched=""
   fetched="$(git -C "$APP_DIR" rev-parse FETCH_HEAD)"
   [ "$fetched" = "$RELEASE_REF" ] || die "fetched commit did not match the requested immutable release"

@@ -58,6 +58,14 @@ describe("server updater safety contract (SV-AUD-015)", () => {
     expect(executableLines).not.toMatch(/(?:cat|echo|printf)[^\n]*\.env/);
   });
 
+  it("fetches the full release history so merge-commit targets can fast-forward", () => {
+    // Regression: --depth 1 fetches left FETCH_HEAD parentless, so applying a
+    // merge-commit release died with "unrelated histories" (and re-shallowed
+    // complete checkouts). The fetch must not pass --depth.
+    expect(script).toMatch(/git -C "\$APP_DIR" fetch --no-tags "\$UPDATE_REPOSITORY_URL" "\$RELEASE_REF"/);
+    expect(script).not.toMatch(/fetch --no-tags --depth/);
+  });
+
   it("re-applies the release when the checkout is already at the target commit", () => {
     // A checkout can sit at the release commit while the running container
     // was built from an older tree; the already-at path must still rebuild
