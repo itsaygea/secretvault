@@ -4,6 +4,8 @@
     "target": "ES2022",
     "module": "esnext",
     "moduleResolution": "bundler",
+    // TS7 dropped automatic @types inclusion: pin Node types explicitly (PR #22 CI failure).
+    "types": ["node"],
     "esModuleInterop": true,
     "skipLibCheck": true,
     "forceConsistentCasingInFileNames": true,

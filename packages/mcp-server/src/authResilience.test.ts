@@ -21,7 +21,7 @@ describe("Authentication Resilience, Rate Limiting & Session Revocation", () => 
   it("handleTotpAuthenticate skips backup code bcrypt scans for 6-digit TOTP inputs (SV-010)", async () => {
     const masterKey = Buffer.alloc(32, "c");
     initStepUpAuth(masterKey);
-    const { encrypted } = await encryptSecret("JBSWY3DPEHPK3PXP", masterKey, {
+    const { encrypted } = await encryptSecret("JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP", masterKey, {
       purpose: ENCRYPTION_PURPOSE.TOTP_PENDING,
       aad: buildContextAad(ENCRYPTION_PURPOSE.TOTP_PENDING, { userId: "user-1", recordId: "user-1" }),
     });

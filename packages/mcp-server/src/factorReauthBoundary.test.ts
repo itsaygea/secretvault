@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "@secretvault/testing";
-import { authenticator } from "otplib";
+import { generateSync } from "otplib";
 import { encryptSecret, ENCRYPTION_PURPOSE, buildContextAad } from "@secretvault/shared";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
@@ -65,7 +65,7 @@ class FakeSupabase {
 const masterKey = Buffer.alloc(32, 9);
 const USER_ID = "user-victim";
 const PASSWORD = "correct-horse-battery-staple";
-const TOTP_SECRET = "JBSWY3DPEHPK3PXP";
+const TOTP_SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 
 let fakeSupabase: FakeSupabase;
 let appServer: Server | null = null;
@@ -157,7 +157,7 @@ async function passwordGrant(operation: string, session: string, password = PASS
  * a valid TOTP code.
  */
 async function factorGrant(operation: string, session: string): Promise<string | null> {
-  const code = authenticator.generate(TOTP_SECRET);
+  const code = generateSync({ secret: TOTP_SECRET });
   const r = await jsonRequest("/v1/auth/totp/authenticate", { method: "POST", session, body: { code, operation } });
   return r.response.status === 200 ? (r.body.grant as string) : null;
 }

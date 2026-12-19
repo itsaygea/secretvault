@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "type": "module",
   "private": true,
+  "engines": {
+    "node": ">=22"
+  },
   "bin": {
     "secretvault": "./bin/secretvault-mcp.js",
     "secretvault-cli": "./bin/secretvault-mcp.js",
@@ -26,11 +29,11 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@secretvault/shared": "file:packages/shared",
-    "@simplewebauthn/server": "^13.1.2",
+    "@simplewebauthn/server": "^14.2.0",
     "@supabase/supabase-js": "^2.45.0",
-    "bcryptjs": "^2.4.3",
+    "bcryptjs": "^3.0.3",
     "express": "^5.2.1",
-    "otplib": "^12.0.1",
+    "otplib": "^13.6.0",
     "pg": "^8.16.3",
     "qrcode": "^1.5.4",
     "zod": "^4.6.6"
@@ -39,7 +42,7 @@
     "@secretvault/testing": "file:packages/testing",
     "@types/node": "^22.0.0",
     "tsx": "^4.23.15",
-    "typescript": "^5.5.0"
+    "typescript": "^7.0.2"
   },
   "overrides": {
     "@hono/node-server": "^2.0.11",
