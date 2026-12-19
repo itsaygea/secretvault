@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach } from "@secretvault/testing";
 import bcrypt from "bcryptjs";
-import { authenticator } from "otplib";
+import { generateSync } from "otplib";
 import { encryptSecret, ENCRYPTION_PURPOSE, buildContextAad } from "@secretvault/shared";
 import {
   initStepUpAuth,
@@ -13,7 +13,7 @@ import {
 } from "./stepup.js";
 
 const MASTER = Buffer.alloc(32, "f");
-const SECRET = "JBSWY3DPEHPK3PXP";
+const SECRET = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP";
 
 type Row = Record<string, any>;
 
@@ -161,7 +161,7 @@ describe("Factor lifecycle (SV-013, SV-014, SV-015, SV-067)", () => {
     expect(store.totp_pending_enrollments).toHaveLength(1);
 
     // Existing factor still authenticates while pending is open
-    const code = authenticator.generate(SECRET);
+    const code = generateSync({ secret: SECRET });
     const auth = await handleTotpAuthenticate(supabase, MASTER, "user-1", { code });
     expect(auth.status).toBe(200);
     expect((auth.body as any).stepUpToken).toBeTruthy();
@@ -182,7 +182,7 @@ describe("Factor lifecycle (SV-013, SV-014, SV-015, SV-067)", () => {
       return (setup.body as any).secret as string;
     })();
 
-    const code = authenticator.generate(pendingSecret);
+    const code = generateSync({ secret: pendingSecret });
     const verify = await handleTotpVerifySetup(supabase, MASTER, "user-2", { code });
     expect(verify.status).toBe(200);
     const body = verify.body as any;

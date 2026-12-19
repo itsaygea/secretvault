@@ -48,9 +48,16 @@ updates:
         update-types:
           - "minor"
           - "patch"
+      # Toolchain majors are deliberately NOT grouped here: PR #22 bundled
+      # typescript+@types/node with auth-runtime majors, and the toolchain
+      # failure masked an otplib API deletion. typescript/@types/node majors
+      # arrive as individual PRs for isolated review.
       npm-major:
         patterns:
           - "*"
+        exclude-patterns:
+          - "typescript"
+          - "@types/*"
         update-types:
           - "major"
 

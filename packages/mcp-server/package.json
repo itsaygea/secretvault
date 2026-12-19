@@ -35,8 +35,10 @@
     "build": "npm run clean && tsc && chmod +x dist/index.js && cp -r ui/. dist/ui/",
     "reset-admin-password": "node dist/cli.js"
   },
+  "engines": {
+    "node": ">=22"
+  },
   "devDependencies": {
-    "@types/bcryptjs": "^3.0.0",
     "@types/express": "^5.0.6",
     "@types/pg": "^8.15.5",
     "@types/qrcode": "^1.5.5"

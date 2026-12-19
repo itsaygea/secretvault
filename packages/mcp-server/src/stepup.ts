@@ -3,7 +3,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import type { Database } from "@secretvault/shared";
 import { decryptSecret, encryptSecret, ENCRYPTION_PURPOSE, buildContextAad } from "@secretvault/shared";
 import bcrypt from "bcryptjs";
-import { authenticator } from "otplib";
+import { generateSecret, generateURI, verifySync } from "otplib";
 import QRCode from "qrcode";
 import {
   generateRegistrationOptions,
@@ -262,6 +262,12 @@ export async function handleWebAuthnRegisterOptions(
     userName: username,
     userDisplayName: username,
     attestationType: "none",
+    // Pin offered algorithms deliberately: library defaults changed in
+    // @simplewebauthn/server v14 (ES384 preferred, ML-DSA-44 preferred on
+    // PQC-capable runtimes). Whether ML-DSA is offered would otherwise flip
+    // silently with the server Node/OpenSSL build. ES256/EdDSA/RS256 cover
+    // current platform authenticators; revisit ML-DSA as a deliberate upgrade.
+    supportedAlgorithmIDs: [-7, -8, -257], // ES256, EdDSA, RS256 (COSEALG)
     excludeCredentials,
     authenticatorSelection: {
       userVerification: "preferred",
@@ -558,8 +564,8 @@ export async function handleTotpSetup(
   userId: string,
   username: string,
 ): Promise<{ status: number; body: unknown }> {
-  const secret = authenticator.generateSecret();
-  const otpauth = authenticator.keyuri(username, "SecretVault", secret);
+  const secret = generateSecret();
+  const otpauth = generateURI({ label: username, issuer: "SecretVault", secret });
   const qrCodeDataUrl = await QRCode.toDataURL(otpauth);
   const { encrypted } = await encryptSecret(secret, masterKey, {
     purpose: ENCRYPTION_PURPOSE.TOTP_PENDING,
@@ -650,7 +656,7 @@ export async function handleTotpVerifySetup(
     purpose: ENCRYPTION_PURPOSE.TOTP_PENDING,
     aad: buildContextAad(ENCRYPTION_PURPOSE.TOTP_PENDING, { userId, recordId: userId }),
   });
-  const valid = authenticator.verify({ token: code, secret });
+  const valid = verifySync({ token: code, secret }).valid;
 
   if (!valid) {
     await recordAuditEvent(supabase, {
@@ -719,7 +725,7 @@ export async function handleTotpAuthenticate(
       purpose: ENCRYPTION_PURPOSE.TOTP_PENDING,
       aad: buildContextAad(ENCRYPTION_PURPOSE.TOTP_PENDING, { userId, recordId: userId }),
     });
-    isValid = authenticator.verify({ token: trimmed, secret });
+    isValid = verifySync({ token: trimmed, secret }).valid;
   }
 
   // Backup recovery code — atomic compare-and-delete (SV-015)

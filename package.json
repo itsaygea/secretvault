@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "type": "module",
   "private": true,
+  "engines": {
+    "node": ">=22"
+  },
   "bin": {
     "secretvault": "./bin/secretvault-mcp.js",
     "secretvault-cli": "./bin/secretvault-mcp.js",
@@ -37,7 +40,7 @@
   },
   "devDependencies": {
     "@secretvault/testing": "file:packages/testing",
-    "@types/node": "^26.6.12",
+    "@types/node": "^22.0.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"
   },

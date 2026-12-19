@@ -14,5 +14,8 @@
   "scripts": {
     "clean": "rm -rf dist",
     "build": "npm run clean && tsc"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0"
   }
 }
