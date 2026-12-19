@@ -29,19 +29,19 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@secretvault/shared": "file:packages/shared",
-    "@simplewebauthn/server": "^14.2.0",
-    "@supabase/supabase-js": "^2.45.0",
+    "@simplewebauthn/server": "^14.2.1",
+    "@supabase/supabase-js": "^2.120.1",
     "bcryptjs": "^3.0.3",
-    "express": "^5.2.1",
+    "express": "^5.3.0",
     "otplib": "^13.6.0",
-    "pg": "^8.16.3",
+    "pg": "^8.23.1",
     "qrcode": "^1.5.4",
     "zod": "^4.6.6"
   },
   "devDependencies": {
     "@secretvault/testing": "file:packages/testing",
     "@types/node": "^22.0.0",
-    "tsx": "^4.23.15",
+    "tsx": "^4.23.16",
     "typescript": "^7.0.2"
   },
   "overrides": {
