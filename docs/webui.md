@@ -8,7 +8,7 @@ SecretVault provides a responsive Web UI (`http://localhost:3004/ui` or `https:/
 
 The Web UI allows operators and administrators to:
 
-- 🔑 **Manage Secrets**: Add, edit, rotate, and soft-delete encrypted secrets.
+- 🔑 **Manage Secrets**: Add, edit, rotate, and permanently delete encrypted secrets (deletion removes the row; it is not a soft delete).
 - 🌐 **Configure Service Profiles**: Define upstream reverse-proxy routes (`/proxy/:service/*`) with server-side credential injection.
 - 👤 **User & Client Management**: Provision users and generate scoped client keys (`sv_...`).
 - 📜 **Audit Trail Inspection**: Review access logs showing timestamp, caller user ID, target service, and path.
@@ -64,8 +64,9 @@ When a human operator clicks **Reveal Secret**, SecretVault requires a Step-Up a
 If admin credentials are lost or locked out, SecretVault provides a break-glass CLI helper inside the server container:
 
 ```bash
-# On the SecretVault server host:
-docker exec -it secretvault-mcp secretvault-break-glass
+# On the SecretVault server host (non-interactive; --confirm required):
+docker exec -i secretvault-mcp secretvault-break-glass \
+  --username admin --confirm --password-stdin < newpass.txt
 ```
 
-Follow the prompts to reset the administrator password or generate a break-glass setup code.
+This resets the administrator password (add `--reset-2fa` to also wipe WebAuthn/TOTP factors) and revokes the user's active sessions. See `docs/ops.md` §2 for the full procedure.

@@ -46,15 +46,15 @@ Every security-relevant route maps to exactly one audit access_type. Critical op
 | POST/DELETE/PATCH /api/clients | `client_create` / `client_update` / `client_delete` | user_id + client_id metadata | metadata read |
 | POST /api/clients/:id/reveal | `client_key_reveal` | user_id | fail closed |
 | POST /api/clients/:id/regenerate | `client_key_regenerate` | user_id | fail closed |
-| POST/DELETE /api/service-profiles | `service_profile_create` / `service_profile_delete` | user_id | metadata read |
+| POST/DELETE/PATCH /api/service-profiles | `service_profile_create` / `service_profile_delete` / `service_profile_update` | user_id | metadata read |
 | PATCH /api/settings | `system_setting_change` | admin user_id | metadata read |
 | PATCH /api/settings/audit-retention | `audit_retention_change` | admin user_id | metadata read |
 | POST /api/secrets (create) | `secret_create` | user_id, client_id | fail closed |
 | POST /api/secrets/:name/rotate | `secret_rotate` | user_id, client_id | fail closed |
 | DELETE /api/secrets/:name | `secret_delete` | user_id, client_id | fail closed |
 | POST /api/secrets/:name/reveal | `ui_reveal` | user_id | fail closed (finalize must succeed) |
-| MCP create/rotate/delete secret | `secret_create` / `secret_rotate` / `secret_delete` | user_id, client_id | fail closed |
-| MCP list/search/get-reference | `secret_list` / `secret_search` / `secret_reference` | user_id, client_id | metadata read |
+| MCP create/rotate/delete secret | `mcp_secret_create` / `mcp_secret_rotate` / `mcp_secret_delete` | user_id, client_id | fail closed |
+| MCP list/search/get-reference | `mcp_list_secrets` / `mcp_search_secrets` / `mcp_reference` | user_id, client_id | metadata read |
 | GET /v1/client/secrets/:name | `client_secret_read` | user_id, client_id | fail closed |
 | * /proxy/:service/* | `proxy` | user_id, client_id, source metadata | fail closed |
 | Any route missing auth/scope | `authorization_denied` | user_id, client_id (if known) | metadata read + repeated-denial alert |

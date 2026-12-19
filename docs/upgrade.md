@@ -43,6 +43,14 @@ Use the existing secret; do not generate a replacement during the upgrade.
 This is a server-side secret. Keep it in `.env` or a secret manager, never in
 the repository, client configuration, browser code, or commit history.
 
+Distribution (prebuilt-image) deployments additionally require **both** image
+variables — the distribution Compose file refuses to start without them:
+
+```env
+SECRETVAULT_IMAGE=ghcr.io/itsaygea/secretvault:<release-version>
+SECRETVAULT_DIGEST=sha256:<digest-from-the-release>
+```
+
 ## Source checkout upgrade
 
 ### Automated server updater
@@ -65,7 +73,10 @@ release would overwrite one. Arbitrary tracked edits are refused; if a prior
 rsync already placed the exact requested release on disk, the updater adopts
 the Git metadata without overwriting files. Backups are written beside the
 deployment in a timestamped directory with a `SHA256SUMS` manifest. The updater
-does not print `.env` or database values.
+does not print `.env` or database values. One exception: if the deployment is
+already at the requested release, the updater re-applies it without taking a
+backup, and its failure message says so instead of pointing at a backup
+directory that was never created.
 
 For an older checkout that does not yet contain the updater, fetch the script
 from the repository and run it in dry-run mode first:

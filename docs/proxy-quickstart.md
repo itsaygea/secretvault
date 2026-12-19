@@ -42,6 +42,25 @@ https://vault.example.com/proxy/zai/api/coding/paas/v4
 Clients authenticate to SecretVault with the client linking key. They do not
 need, and should never receive, the real Z.AI key.
 
+## Optional: exchange the client key for a short-lived proxy token
+
+An application that should not hold the long-lived client key can exchange it
+once for a short-lived bearer token (`svt_...`, 15-minute TTL) scoped to a
+single proxy service. The exchange requires a proxy-capable client linking
+key and is rate-limited:
+
+```bash
+curl -s -X POST https://vault.example.com/api/client/token \
+  -H "Authorization: Bearer sv_1234567890abcdef..." \
+  -H "Content-Type: application/json" \
+  -d '{"scopes": ["proxy:zai"]}'
+```
+
+Send the returned `svt_...` token as the Bearer credential to
+`/proxy/zai/...` instead of the client key. The token is bound to the client
+key version, account epoch, and granted capabilities, so rotating the client
+key or revoking its proxy scope invalidates outstanding tokens.
+
 ## MiniMax Code CLI (`mcode`)
 
 For the Z.AI coding-plan endpoint, use MCode's OpenAI Completions format and

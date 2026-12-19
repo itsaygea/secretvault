@@ -93,10 +93,13 @@ Dependencies are triaged by updating, not by pinning scanner noise away.
 - **Accepted risk.** Suppression requires an entry in `.trivyignore` **and** a
   matching owner/rationale/scope/expiration entry in
   `.github/trivy/accepted-risk.yml`; the gate self-test fails on unannotated
-  or expired suppressions. As of 2026-12-17 there are no accepted risks and
-  `npm audit` is clean; the outstanding major-version upgrades
-  (`@simplewebauthn/server`, `bcryptjs`, `ipaddr.js`, `otplib`, `typescript`,
-  `@types/node`) are deliberate deferrals proposed individually by Dependabot.
+  or expired suppressions. As of 2026-12-18 there are no accepted risks and
+  `npm audit` is clean. The 2026 major-version upgrades
+  (`@simplewebauthn/server`, `bcryptjs`, `ipaddr.js`, `otplib`,
+  `typescript`) have landed with their compatibility fixes (otplib v13
+  migration, pinned WebAuthn algorithm allowlist, explicit TypeScript
+  `types`); `@types/node` is deliberately held on the `^22` line by
+  Dependabot configuration to track the supported Node 22 runtime.
 - **Exact pins.** The one deliberate exact third-party pin, `mcp-remote`
   (SV-AUD-012: the generated launcher runs with the client key, so it must
   never resolve a mutable "latest" at runtime), is kept in sync across

@@ -70,7 +70,7 @@ Pin the exact image you want to run by setting these in `.env` (or your
 shell). A digest pins immutable bytes and is immune to tag retagging:
 
 ```env
-SECRETVAULT_IMAGE=ghcr.io/itsaygea/secretvault:v1.0.0
+SECRETVAULT_IMAGE=ghcr.io/itsaygea/secretvault:<release-version>
 # strongly recommended — pin the digest too:
 SECRETVAULT_DIGEST=sha256:<digest-from-the-release>
 ```

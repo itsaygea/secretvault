@@ -17,6 +17,8 @@ SecretVault is a Bounded Egress Gateway and Secret Proxy system designed to safe
 | 🚀 **[Self-Hosting Installation](install.md)** | Production deployment guide | PostgreSQL setup, Supabase connection, Caddy SSL termination |
 | 🛡️ **[Security Architecture](security.md)** | Threat model & cipher design | AES-256-GCM authenticated encryption, HKDF key derivation, memory isolation |
 | 🔧 **[Operations & Disaster Recovery](ops.md)** | Maintenance & backups | `pg_dump` database backups, HA PostgreSQL failover, container upgrades |
+| ⬆️ **[Upgrade Guide](upgrade.md)** | Updating an existing deployment | Backup-first `upgrade-server.sh`, digest-pinned distribution images, already-at-release behavior |
+| 📘 **API Reference (OpenAPI)** | Machine-readable REST API contract | Served at `/docs/openapi.json`; checked-in copy drift-checked in CI |
 
 ---
 

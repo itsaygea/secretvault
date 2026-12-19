@@ -11,10 +11,10 @@ Traditional secret managers return raw plaintext API keys and database passwords
 
 **SecretVault enforces a Bounded Egress Gateway Model:**
 
-- 🛡️ **Bounded Egress Gateway Claim**: MCP tools, agent SDKs, and REST API calls cannot retrieve raw secret plaintexts. AI agents receive masked previews (`sk-live-***1234`) or proxy reference tokens (`sv://...`).
+- 🛡️ **Bounded Egress Gateway Claim**: MCP tools, agent SDKs, and REST API calls cannot retrieve raw secret plaintexts. AI agents receive masked previews (`sk-live-***1234`) or short-lived, scoped proxy tokens (`svt_...`) used to call the credential proxy.
 - 🔄 **Server-Side Credential Proxy**: Agents route requests through SecretVault's reverse proxy (`/proxy/:service/*`), which decrypts and injects real credentials server-side directly into outbound HTTP headers.
-- 🌐 **Upstream Response Trust Boundary**: SecretVault injects credentials into outbound requests, but response bodies returned by third-party services reside within the upstream service's trust boundary. Current mitigations include HTTPS-by-default destinations, private-network rejection, and canonical origin validation; transparent response-body sanitization and universal path/method policy are not claimed.
-- 🔑 **AES-256-GCM Encryption**: All secrets are encrypted locally using AES-256-GCM before being saved to Supabase/PostgreSQL.
+- 🌐 **Upstream Response Trust Boundary**: SecretVault injects credentials into outbound requests, but response bodies returned by third-party services reside within the upstream service's trust boundary. Current mitigations include HTTPS-by-default destinations, private-network rejection, canonical origin validation, and credential-reflection scanning of upstream response bodies (a response containing reflected credential material is blocked with `502` instead of being returned); general response-body sanitization and universal path/method policy are not claimed.
+- 🔑 **AES-256-GCM Encryption**: All secrets are encrypted server-side using AES-256-GCM (v2 envelopes with HKDF per-secret keys and context-bound AAD) before being saved to Supabase/PostgreSQL.
 - 🔐 **Human-Only Step-Up Auth**: High-risk Web UI operations (such as revealing raw secrets to human operators) require hardware WebAuthn Passkeys or TOTP 2FA assertion.
 
 ---
@@ -73,6 +73,10 @@ nano .env # Paste master key and database connection parameters
 
 # 4. Restrict file permissions & launch stack
 chmod 600 .env
+# The base compose file runs only the SecretVault server and expects an
+# external PostgreSQL/Supabase (SECRETVAULT_DATABASE_URL etc. in .env).
+# For an all-in-one stack (bundled PostgreSQL + PostgREST), add the overlay:
+# docker compose -f docker-compose.yml -f docker-compose.bundled.yml up -d
 docker compose up -d
 
 # 5. Verify health check & access Web UI
