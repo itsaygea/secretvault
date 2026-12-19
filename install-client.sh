@@ -61,7 +61,7 @@ main() {
 
   # 1. Verify Node.js & npx
   if ! command -v node &>/dev/null; then
-    echo -e "${RED}Error: Node.js (version 18+) is required to run SecretVault Client Setup.${RESET}" >&2
+    echo -e "${RED}Error: Node.js (version 22+) is required to run SecretVault Client Setup.${RESET}" >&2
     echo "Please install Node.js from https://nodejs.org or using your system package manager."
     exit 1
   fi

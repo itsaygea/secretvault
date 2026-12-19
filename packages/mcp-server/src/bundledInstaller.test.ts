@@ -124,6 +124,12 @@ describe("#94 bundled PostgREST sidecar — full stack", () => {
     expect(appBlock).toMatch(/postgrest-proxy:/);
   });
 
+  it("rotates the authenticator password on re-run instead of stamping only the placeholder", () => {
+    const install = readFileSync(resolve(repoRoot, "install-server.sh"), "utf8");
+    expect(install).toMatch(/CREATE ROLE authenticator LOGIN PASSWORD '/);
+    expect(install).not.toMatch(/s\/__SV_AUTHENTICATOR_PASSWORD__\//);
+  });
+
   it("bootstraps PostgREST roles (authenticator/anon/service_role) on first boot", () => {
     const init = readFileSync(
       resolve(repoRoot, "bundled", "postgres-init.sql"),

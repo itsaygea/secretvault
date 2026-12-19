@@ -397,7 +397,9 @@ case "$BACKEND_OPTION" in
     # postgres init SQL (bind-mounted into postgres on first boot). The placeholder
     # is replaced only here, so each install gets a unique network-internal password.
     if [ -f bundled/postgres-init.sql ]; then
-      sed -i "s/__SV_AUTHENTICATOR_PASSWORD__/${SV_AUTHENTICATOR_PASSWORD}/g" bundled/postgres-init.sql
+      # Match the placeholder or a previously stamped password so re-runs
+      # rotate the authenticator password instead of only the first install.
+      sed -i -E "s/(CREATE ROLE authenticator LOGIN PASSWORD ')[^']*/\1${SV_AUTHENTICATOR_PASSWORD}" bundled/postgres-init.sql
     fi
     ;;
   2)

@@ -190,10 +190,18 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Resolve published image digest
+        id: digest
+        run: |
+          DIGEST="$(docker buildx imagetools inspect "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest" --format '{{.Manifest.Digest}}')"
+          test -n "$DIGEST"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
       - name: Pull published image via distribution Compose
         working-directory: ${{ runner.temp }}
         env:
           SECRETVAULT_IMAGE: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:latest
+          SECRETVAULT_DIGEST: ${{ steps.digest.outputs.digest }}
         run: |
           cp ${{ github.workspace }}/docker-compose.yml ./docker-compose.yml
           cp ${{ github.workspace }}/docker-compose.dist.yml ./docker-compose.dist.yml

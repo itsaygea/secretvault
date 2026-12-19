@@ -178,4 +178,12 @@ describe("SV-031 registry image distribution", () => {
     expect(wf).toMatch(/provenance: true/);
     expect(wf).toMatch(/attest-build-provenance/);
   });
+
+  it("the publish dist-smoke supplies the digest the distribution Compose requires", () => {
+    const wf = readFileSync(join(repoRoot, ".github", "workflows", "publish.yml"), "utf8");
+    // docker-compose.dist.yml requires SECRETVAULT_IMAGE *and* SECRETVAULT_DIGEST;
+    // resolving the digest of the just-published :latest keeps the smoke meaningful.
+    expect(wf).toMatch(/imagetools inspect/);
+    expect(wf).toMatch(/SECRETVAULT_DIGEST: \$\{\{ steps\.digest\.outputs\.digest \}\}/);
+  });
 });

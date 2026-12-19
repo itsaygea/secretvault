@@ -42,6 +42,17 @@ describe("server updater safety contract (SV-AUD-015)", () => {
     expect(script).toMatch(/compose exec -T postgres pg_dump/);
   });
 
+  it("bundled-mode env fallback requires non-empty values and reports a missing backup honestly", () => {
+    // .env.example ships empty POSTGRES_PASSWORD=, so an external install
+    // copied from it must not be misdetected as bundled.
+    expect(script).toMatch(/grep -Eq '\^POSTGRES_PASSWORD=\.\+'/);
+    expect(script).toMatch(/grep -Eq '\^PGRST_JWT_SECRET=\.\+'/);
+    // The already-at-release path may take no backup; the failure message
+    // must not point at a directory that was never created.
+    expect(script).toMatch(/if \[ -d "\$BACKUP_DIR" \]; then/);
+    expect(script).toMatch(/No backup was taken for this run/);
+  });
+
   it("rejects non-matching tracked checkouts, supports safe adoption, and refuses destructive rollback commands", () => {
     expect(script).toMatch(/git -C \"\$APP_DIR\" hash-object/);
     expect(script).toMatch(/tracked checkout differs from the requested release/);

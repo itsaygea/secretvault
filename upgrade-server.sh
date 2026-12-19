@@ -229,7 +229,7 @@ detect_compose_mode() {
     USE_CADDY=false
     USE_DIST=false
     if [[ "$labels" == *docker-compose.bundled.yml* ]] || \
-       { [ -z "$labels" ] && grep -q '^POSTGRES_PASSWORD=' "$ENV_FILE" && grep -q '^PGRST_JWT_SECRET=' "$ENV_FILE"; }; then
+       { [ -z "$labels" ] && grep -Eq '^POSTGRES_PASSWORD=.+' "$ENV_FILE" && grep -Eq '^PGRST_JWT_SECRET=.+' "$ENV_FILE"; }; then
       USE_BUNDLED=true
     fi
     [[ "$labels" == *docker-compose.caddy.yml* ]] && USE_CADDY=true
@@ -526,7 +526,11 @@ deploy_release() {
   compose up -d --build
   if ! wait_for_readiness; then
     echo -e "${RED}SecretVault did not become ready after 120 seconds.${RESET}" >&2
-    echo "The database backup is at: $BACKUP_DIR" >&2
+    if [ -d "$BACKUP_DIR" ]; then
+      echo "The database backup is at: $BACKUP_DIR" >&2
+    else
+      echo "No backup was taken for this run (already-at-release re-apply)." >&2
+    fi
     echo "Do not restore an older application image across forward-only migrations without also restoring the database backup." >&2
     echo "Inspect with: docker compose ${COMPOSE_FILES[*]} logs secretvault-mcp" >&2
     return 1
