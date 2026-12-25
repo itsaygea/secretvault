@@ -21,6 +21,12 @@ if (arg === "setup") {
   process.exit(0);
 }
 
+if (arg === "__refresh-mcp-launcher") {
+  const { handleRefreshMcpLauncherCli } = await import("./cli/setup.js");
+  handleRefreshMcpLauncherCli();
+  process.exit(process.exitCode ?? 0);
+}
+
 if (arg === "update" || arg === "upgrade") {
   const { handleUpdateCli } = await import("./cli/update.js");
   await handleUpdateCli();

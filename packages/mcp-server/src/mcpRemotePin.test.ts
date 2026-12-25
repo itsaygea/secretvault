@@ -20,9 +20,10 @@ describe("mcp-remote version pinning (SV-AUD-012)", () => {
     expect(setupSrc).toMatch(/exec npx -y \$\{MCP_REMOTE_SPEC\}/);
   });
 
-  it("the Windows launcher spawns the pinned spec, not bare mcp-remote", () => {
-    expect(setupSrc).toMatch(/\["-y", \$\{JSON\.stringify\(MCP_REMOTE_SPEC\)\}/);
-    expect(setupSrc).toMatch(/spawn\(command, \{ stdio: "inherit", shell: true \}\)/);
+  it("the Windows launcher spawns npx-cli.js with the pinned spec and no shell", () => {
+    expect(setupSrc).toMatch(/\[npxCli, "-y", \$\{JSON\.stringify\(MCP_REMOTE_SPEC\)\}/);
+    expect(setupSrc).toMatch(/spawn\(process\.execPath, args, \{ stdio: "inherit" \}\)/);
+    expect(setupSrc).not.toMatch(/shell:\s*true/);
   });
 
   it("keeps package.json and the lockfile in sync with the constant (SV-AUD-012)", () => {

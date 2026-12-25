@@ -219,9 +219,18 @@ main() {
 
   echo -e "${GREEN}✓ SecretVault CLI binaries ('secretvault', 'securevault') installed and available at $(command -v secretvault).${RESET}\n"
 
+  # Refresh the generated MCP launcher using the newly installed CLI code.
+  # Never touches credentials; failure warns without failing the install.
+  refresh_installed_mcp_launcher() {
+    if ! "$LOCAL_BIN_DIR/secretvault" __refresh-mcp-launcher; then
+      echo -e "${YELLOW}Warning: SecretVault installed, but refreshing the MCP launcher failed. Re-run 'secretvault update' or 'secretvault setup' to repair it.${RESET}" >&2
+    fi
+  }
+
   echo -e "${GREEN}✓ Environment ready. Launching setup...${RESET}\n"
   if [ -e /dev/tty ]; then
     if [ "${SECRETVAULT_NON_INTERACTIVE:-0}" = "1" ]; then
+      refresh_installed_mcp_launcher
       echo -e "${GREEN}✓ Non-interactive update complete; existing local credentials were not changed.${RESET}"
       return 0
     fi
@@ -234,6 +243,7 @@ main() {
     fi
   else
     if [ "${SECRETVAULT_NON_INTERACTIVE:-0}" = "1" ]; then
+      refresh_installed_mcp_launcher
       echo -e "${GREEN}✓ Non-interactive update complete; existing local credentials were not changed.${RESET}"
       return 0
     fi
