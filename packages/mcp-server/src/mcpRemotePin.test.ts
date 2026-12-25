@@ -21,7 +21,8 @@ describe("mcp-remote version pinning (SV-AUD-012)", () => {
   });
 
   it("the Windows launcher spawns the pinned spec, not bare mcp-remote", () => {
-    expect(setupSrc).toMatch(/spawn\("npx", \["-y",\s*\$\{JSON\.stringify\(MCP_REMOTE_SPEC\)\}/);
+    expect(setupSrc).toMatch(/\["-y", \$\{JSON\.stringify\(MCP_REMOTE_SPEC\)\}/);
+    expect(setupSrc).toMatch(/spawn\(command, \{ stdio: "inherit", shell: true \}\)/);
   });
 
   it("keeps package.json and the lockfile in sync with the constant (SV-AUD-012)", () => {
