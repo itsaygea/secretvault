@@ -29,7 +29,7 @@ SecretVault acts as a credentialed proxy gateway between client applications/age
 ### Authenticated Encryption
 - **Algorithm**: AES-256-GCM (Galois/Counter Mode) authenticated symmetric encryption.
 - **Key Derivation**: HKDF-SHA256 per-purpose Data Encryption Keys (DEKs) derived from the 32-byte master key (`SECRETVAULT_MASTER_KEY` or `SECRETVAULT_MASTER_KEY_FILE`) with explicit context domain separation (`secretvault:dek:v1:<purpose>`).
-- **Envelope Format**: Ciphertext is stored in versioned `v1:key_id:iv:ciphertext:authTag` format with a 12-byte (96-bit) random IV and 16-byte GCM authentication tag. Legacy `iv:ciphertext:authTag` blobs remain readable via fallback decryption.
+- **Envelope Format**: Ciphertext is stored by default in the versioned `v2:keyId:purpose:iv:ciphertext:authTag` envelope with a 12-byte (96-bit) random IV and 16-byte GCM authentication tag. Version, key ID, purpose, and a context-bound AAD (purpose plus the owning user and, per purpose, the immutable record or client identifier) are authenticated with the ciphertext. Older `v1:keyId:iv:ciphertext:authTag` and pre-versioning `iv:ciphertext:authTag` blobs remain readable for compatibility; `migrate-envelopes` re-encrypts them to v2.
 
 ---
 
