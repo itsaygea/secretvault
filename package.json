@@ -27,22 +27,22 @@
     "test": "node --import tsx --test --test-reporter=spec 'packages/*/src/**/*.test.ts'"
   },
   "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@secretvault/shared": "file:packages/shared",
-    "@simplewebauthn/server": "^14.2.0",
-    "@supabase/supabase-js": "^2.45.0",
+    "@simplewebauthn/server": "^14.2.1",
+    "@supabase/supabase-js": "^2.121.0",
     "bcryptjs": "^3.0.3",
-    "express": "^5.2.1",
+    "express": "^5.3.0",
     "otplib": "^13.6.0",
-    "pg": "^8.16.3",
+    "pg": "^8.23.1",
     "qrcode": "^1.5.4",
     "zod": "^4.6.6"
   },
   "devDependencies": {
     "@secretvault/testing": "file:packages/testing",
     "@types/node": "^22.0.0",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "tsx": "^4.23.16",
+    "typescript": "^7.1.2"
   },
   "overrides": {
     "@hono/node-server": "^2.0.11",
