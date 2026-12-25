@@ -106,8 +106,7 @@ Dependencies are triaged by updating, not by pinning scanner noise away.
   `packages/mcp-server/package.json`, the `MCP_REMOTE_VERSION` constant in
   `packages/mcp-server/src/cli/setup.ts`, and the lockfile — enforced by
   `mcpRemotePin.test.ts`. Bumping it is a reviewed change (changelog audit +
-  `--header`/`--header-file` probe evidence), not a reflex; see
-  `docs/mcp-remote-stale-pin.md` for why the previous pin rotted.
+  `--header`/`--header-file` probe evidence), not a reflex.
 
 ## Supported versions
 

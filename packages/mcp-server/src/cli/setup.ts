@@ -30,8 +30,7 @@ function getHomeDir(): string {
  * probed against a mock MCP server), OAuth/session fixes, forward-failure
  * JSON-RPC errors, and the express dependency drop in v0.18.4 (node:http OAuth
  * callback). Dependabot (.github/dependabot.yml) proposes bumps weekly; merging
- * one requires re-running that probe evidence, not a reflexive re-pin. See
- * docs/mcp-remote-stale-pin.md.
+ * one requires re-running that probe evidence, not a reflexive re-pin.
  */
 const MCP_REMOTE_VERSION = "0.19.0";
 const MCP_REMOTE_SPEC = `mcp-remote@${MCP_REMOTE_VERSION}`;

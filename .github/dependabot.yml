@@ -1,6 +1,6 @@
 # Dependabot configuration — SecretVault dependency/update triage.
 #
-# Why this exists (2026-12-17, docs/mcp-remote-stale-pin.md): mcp-remote was
+# Why this exists (2026-12-17): mcp-remote was
 # exact-pinned to 0.1.38 in 2026-07-29 (then latest, SV-AUD-012) and never
 # revisited, so it silently rotted for five months while 40+ releases shipped
 # and a --header-file bug went unnoticed. The pin itself is the policy
@@ -16,8 +16,7 @@
 # MCP_REMOTE_VERSION constant in packages/mcp-server/src/cli/setup.ts.
 # Before merging an mcp-remote bump PR, mirror the new version into that
 # constant (mcpRemotePin.test.ts fails CI until both agree) and re-run the
-# --header / --header-file / server-discover probe evidence from
-# docs/mcp-remote-stale-pin.md.
+# --header / --header-file / server-discover probe evidence.
 #
 # GitHub Actions are SHA-pinned (scripts/check-workflow-pins.mjs enforces it):
 # Dependabot PRs update the SHA and its "# vX.Y.Z" comment together — review
