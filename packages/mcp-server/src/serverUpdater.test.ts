@@ -51,7 +51,7 @@ describe("server updater safety contract (SV-AUD-015)", () => {
     expect(script).toMatch(/compose exec -T postgres pg_dump/);
   });
 
-  it("bundled-mode env fallback requires non-empty values and reports a missing backup honestly", () => {
+  it("bundled-mode env fallback requires non-empty values and backs up on every real path", () => {
     // .env.example ships empty POSTGRES_PASSWORD=, so an external install
     // copied from it must not be misdetected as bundled.
     const deployCommon = readFileSync(resolve(root, "scripts/deploy-common.sh"), "utf8");
@@ -59,10 +59,32 @@ describe("server updater safety contract (SV-AUD-015)", () => {
     expect(deployCommon).toMatch(/sv_env_is_bundled\(\)/);
     expect(deployCommon).toMatch(/sv_env_value "\$file" POSTGRES_PASSWORD/);
     expect(deployCommon).toMatch(/sv_env_value "\$file" PGRST_JWT_SECRET/);
-    // The already-at-release path may take no backup; the failure message
-    // must not point at a directory that was never created.
-    expect(script).toMatch(/if \[ -d "\$BACKUP_DIR" \]; then/);
-    expect(script).toMatch(/No backup was taken for this run/);
+    // No path may change .env, tracked files, or containers without a backup,
+    // including the already-at-release re-apply path.
+    expect(script).not.toMatch(/No backup was taken/);
+    expect(script).not.toMatch(/already at release; no backup taken/);
+    expect(script).not.toMatch(/if \[ -d "\$BACKUP_DIR" \]; then/);
+    const alreadyAt = script.indexOf("deployment checkout is already at");
+    const alreadyBackup = script.indexOf("backup_all\n", alreadyAt);
+    const alreadyHeal = script.indexOf("heal_legacy_bundled_init\n", alreadyBackup);
+    const alreadyDeploy = script.indexOf("deploy_release\n", alreadyBackup);
+    expect(alreadyBackup).toBeGreaterThan(alreadyAt);
+    expect(alreadyHeal).toBeGreaterThan(alreadyBackup);
+    expect(alreadyDeploy).toBeGreaterThan(alreadyHeal);
+  });
+
+  it("writes no lock or backup before confirmation", () => {
+    const normalizeAt = script.indexOf("confirm_plan\n");
+    expect(normalizeAt).toBeGreaterThan(-1);
+    // The lock is created only after confirm_plan in both branches.
+    const firstLock = script.indexOf("acquire_lock\n", normalizeAt);
+    expect(firstLock).toBeGreaterThan(normalizeAt);
+    const secondConfirm = script.indexOf("confirm_plan\n", normalizeAt + 1);
+    const secondLock = script.indexOf("acquire_lock\n", secondConfirm);
+    expect(secondConfirm).toBeGreaterThan(firstLock);
+    expect(secondLock).toBeGreaterThan(secondConfirm);
+    const secondBackup = script.indexOf("backup_all\n", secondLock);
+    expect(secondBackup).toBeGreaterThan(secondLock);
   });
 
   it("rejects non-matching tracked checkouts, supports safe adoption, and refuses destructive rollback commands", () => {
@@ -96,8 +118,8 @@ describe("server updater safety contract (SV-AUD-015)", () => {
     // was built from an older tree; the already-at path must still rebuild
     // and verify readiness instead of exiting on the git state alone.
     expect(script).toMatch(/deployment checkout is already at/);
-    expect(script).toMatch(/Self-heal \(mirrors the client updater's skip-path refresh\)/);
-    expect(script).toMatch(/deploy_release\n    ok "deployment re-applied and verified/);
+    expect(script).toMatch(/Re-applying can heal the checkout\/\.env and restart containers/);
+    expect(script).toMatch(/backup_all\n    heal_legacy_bundled_init\n    render_bundled_init_sql\n    deploy_release\n    ok "deployment re-applied and verified/);
   });
 
   it("checks host pg_dump/pg_dumpall before any work on external topologies", () => {

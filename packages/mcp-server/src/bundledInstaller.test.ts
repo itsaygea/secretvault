@@ -84,8 +84,12 @@ describe("#93 bundled PostgreSQL — backwards compatibility", () => {
     expect(base).not.toMatch(/^  postgres:/);
   });
 
-  it("base compose still loads .env as the single source of config", () => {
-    expect(base).toMatch(/env_file:/);
+  it("passes only an explicit allow-list of app settings, never database credentials", () => {
+    expect(base).not.toMatch(/env_file:/);
+    expect(base).not.toMatch(/\bPOSTGRES_PASSWORD\b/);
+    expect(base).not.toMatch(/\bSV_AUTHENTICATOR_PASSWORD\b/);
+    expect(base).toMatch(/SECRETVAULT_MASTER_KEY:/);
+    expect(base).toMatch(/SECRETVAULT_DATABASE_URL:/);
   });
 });
 
@@ -186,7 +190,8 @@ describe("#94 installer — bundled backend selector", () => {
     expect(installer).toMatch(/1\) Bundled Local PostgreSQL \(Recommended\)/);
     expect(installer).toMatch(/2\) Existing PostgreSQL/);
     expect(installer).toMatch(/3\) Supabase Cloud/);
-    expect(installer).toMatch(/BACKEND_OPTION=\$\(prompt_with_default "Select backend" "1"\)/);
+    expect(installer).toMatch(/DEFAULT_BACKEND="1"/);
+    expect(installer).toMatch(/BACKEND_OPTION=\$\(prompt_with_default "Select backend" "\$DEFAULT_BACKEND"\)/);
   });
 
   it("loads the bundled overlay only when bundled mode is chosen", () => {
@@ -242,12 +247,13 @@ describe("#94 installer — bundled backend selector", () => {
     // read SECRETVAULT_SUPABASE_SERVICE_KEY, so external installs wrote an
     // empty service key. prompt_password must also keep its newline off
     // stdout, or every captured value gains a leading newline.
-    expect(installer).toMatch(/SECRETVAULT_SUPABASE_SERVICE_KEY=\$\(prompt_password "Supabase Service Role Key"\)/);
+    expect(installer).toMatch(/SECRETVAULT_SUPABASE_SERVICE_KEY=\$\(prompt_password "Supabase Service Role Key" "\$EXISTING_SUPABASE_SERVICE_KEY"\)/);
     expect(installer).not.toMatch(/^\s*SUPABASE_SERVICE_KEY=/m);
     expect(installer).toMatch(/echo "" >&2/);
     // The app mints per-request tenant tokens with the raw JWT secret, so
-    // external modes must prompt for it and every mode must write it.
-    expect(installer.match(/SECRETVAULT_PGRST_JWT_SECRET=\$\(prompt_password "PostgREST JWT Secret"\)/g)).toHaveLength(2);
+    // external modes must prompt for it (defaulting to the existing value)
+    // and every mode must write it.
+    expect(installer.match(/SECRETVAULT_PGRST_JWT_SECRET=\$\(prompt_password "PostgREST JWT Secret" "\$EXISTING_PGRST_JWT_SECRET"\)/g)).toHaveLength(2);
     expect(installer).toMatch(/printf "SECRETVAULT_PGRST_JWT_SECRET=%s/);
   });
 
@@ -276,7 +282,7 @@ describe("#94 installer — bundled backend selector", () => {
     expect(migrateBlock).toMatch(/image:.*\$\{SECRETVAULT_IMAGE:-secretvault-mcp:latest\}/);
     expect(migrateBlock).toMatch(/SECRETVAULT_MIGRATIONS_BASELINE:/);
     // The runtime app must carry no usable direct database URL: the overlay
-    // blanks the env_file value and keeps the app off the backend network.
+    // blanks the base environment value and keeps the app off backend.
     const appBlock = bundled.split(/^  secretvault-mcp:/m).pop()!;
     expect(appBlock).toMatch(/SECRETVAULT_DATABASE_URL:\s*""/);
   });
@@ -309,8 +315,8 @@ const hasDockerCompose = (() => {
 describe.skipIf(!hasDockerCompose)("#95 bundled installer — docker compose config dry-run", () => {
   const envFile = resolve(repoRoot, ".env");
   const composeFiles = ["-f", "docker-compose.yml", "-f", "docker-compose.bundled.yml"];
-  // The base compose file declares `env_file: .env`; `config` resolves it at
-  // render time, so a throwaway .env must exist with the required variables.
+  // Compose resolves ${...} interpolation from `.env` at config time, so a
+  // throwaway `.env` must exist with the required variables.
   const requiredEnv = {
     SECRETVAULT_MASTER_KEY: "0".repeat(64),
     SECRETVAULT_SUPABASE_URL: "http://postgrest-proxy:8000",
@@ -366,5 +372,14 @@ describe.skipIf(!hasDockerCompose)("#95 bundled installer — docker compose con
     expect(rendered).toMatch(/SECRETVAULT_PGRST_JWT_SECRET:/);
     expect(rendered).toMatch(/name:\s*secretvault_backend/);
     expect(rendered).toMatch(/name:\s*secretvault_frontend/);
+  });
+
+  it("does not pass database/bootstrap passwords to the app container", () => {
+    const appBlock = rendered
+      .split(/^  secretvault-mcp:\n/m)[1]
+      ?.split(/\n  [a-z][a-z0-9-]*:\n/m)[0] ?? "";
+    expect(appBlock).toMatch(/SECRETVAULT_MASTER_KEY:/);
+    expect(appBlock).not.toMatch(/\bPOSTGRES_PASSWORD\b/);
+    expect(appBlock).not.toMatch(/\bSV_AUTHENTICATOR_PASSWORD\b/);
   });
 });

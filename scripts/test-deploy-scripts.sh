@@ -8,6 +8,7 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REAL_GIT="$(command -v git)"
+export REAL_GIT
 for c in python3 flock mktemp timeout setsid; do
   command -v "$c" >/dev/null 2>&1 || { echo "missing required command: $c" >&2; exit 2; }
 done
@@ -43,6 +44,10 @@ case "$*" in
   *"secretvault-mcp wget"*) echo '{"status":"ok"}' ;;
   *"exec -T postgres pg_dumpall"*) echo "-- fake globals" ;;
   *"exec -T postgres pg_dump"*) echo "fake-dump" ;;
+  *"inspect --format"*"working_dir"*)
+    [ -n "${DOCKER_STUB_LABEL_WORKING_DIR:-}" ] && printf '%s\n' "$DOCKER_STUB_LABEL_WORKING_DIR" ;;
+  *"inspect --format"*"config_files"*)
+    [ -n "${DOCKER_STUB_LABEL_CONFIG_FILES:-}" ] && printf '%s\n' "$DOCKER_STUB_LABEL_CONFIG_FILES" ;;
   *) : ;;
 esac
 exit 0
@@ -85,11 +90,17 @@ EOF
 cat > "$STUB_BIN/ptyrun.py" <<'EOF'
 import os, pty, select, sys, time
 cwd, answer, cmd = sys.argv[1], sys.argv[2].encode().decode("unicode_escape"), sys.argv[3:]
+wait_for = os.environ.get("PTYRUN_WAIT_FOR", "").encode()
 pid, fd = pty.fork()
 if pid == 0:
     os.chdir(cwd)
     os.execvp(cmd[0], cmd)
-os.write(fd, answer.encode())
+seen = b""
+sent = False
+def emit(data):
+    if data:
+        sys.stdout.buffer.write(data)
+        sys.stdout.buffer.flush()
 status = None
 deadline = time.time() + 25
 while time.time() < deadline:
@@ -104,8 +115,11 @@ while time.time() < deadline:
         except OSError:
             data = b""
         if data:
-            sys.stdout.buffer.write(data)
-            sys.stdout.buffer.flush()
+            emit(data)
+            seen += data
+    if not sent and (not wait_for or wait_for in seen):
+        os.write(fd, answer.encode())
+        sent = True
 if status is None:
     os.kill(pid, 9)
     _, status = os.waitpid(pid, 0)
@@ -120,7 +134,7 @@ while True:
         break
     if not data:
         break
-    sys.stdout.buffer.write(data)
+    emit(data)
 sys.exit(os.waitstatus_to_exitcode(status))
 EOF
 cat > "$STUB_BIN/pg_dump" <<'EOF'
@@ -166,7 +180,9 @@ run_upgrade() {
   ( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="${TEST_REMOTE:-}" \
       REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
       CURL_STUB_HELPER_MODE="${CURL_STUB_HELPER_MODE:-ok}" CURL_STUB_API_SHA="${CURL_STUB_API_SHA:-}" \
-      SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+      SECRETVAULT_COMPOSE_MODE="${SECRETVAULT_COMPOSE_MODE:-bundled}" DOCKER_STUB_LOG="$SB/docker.log" \
+      DOCKER_STUB_LABEL_WORKING_DIR="${DOCKER_STUB_LABEL_WORKING_DIR:-}" \
+      DOCKER_STUB_LABEL_CONFIG_FILES="${DOCKER_STUB_LABEL_CONFIG_FILES:-}" \
       timeout 60 bash "$REPO_ROOT/upgrade-server.sh" --dir "$APP" --backup-dir "$BKP" "$@" \
       > "$SB/out.log" 2>&1 )
 }
@@ -177,7 +193,9 @@ run_upgrade_piped() {
   ( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="${TEST_REMOTE:-}" \
       REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
       CURL_STUB_HELPER_MODE="${CURL_STUB_HELPER_MODE:-ok}" CURL_STUB_API_SHA="${CURL_STUB_API_SHA:-}" \
-      SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+      SECRETVAULT_COMPOSE_MODE="${SECRETVAULT_COMPOSE_MODE:-bundled}" DOCKER_STUB_LOG="$SB/docker.log" \
+      DOCKER_STUB_LABEL_WORKING_DIR="${DOCKER_STUB_LABEL_WORKING_DIR:-}" \
+      DOCKER_STUB_LABEL_CONFIG_FILES="${DOCKER_STUB_LABEL_CONFIG_FILES:-}" \
       timeout 60 bash -s -- --dir "$APP" --backup-dir "$BKP" "$@" \
       < "$REPO_ROOT/upgrade-server.sh" > "$SB/out.log" 2>&1 )
 }
@@ -200,6 +218,20 @@ assert_not_contains "s1 rendered has no placeholder" "$APP/bundled/postgres-init
 assert_not_contains "s1 no spurious warning" "$SB/out.log" "no SV_AUTHENTICATOR_PASSWORD found"
 if "$REAL_GIT" -C "$APP" diff --quiet; then pass "s1 working tree clean for tracked files"; else fail "s1 working tree clean for tracked files"; fi
 assert_contains "s1 bundled deploy runs migrate explicitly" "$SB/docker.log" "run --rm migrate"
+if find "$BKP" -name SHA256SUMS -print -quit | grep -q .; then pass "s1 already-at-release backup written"; else fail "s1 already-at-release backup written"; fi
+if find "$BKP" -name secretvault.pg_dump -print -quit | grep -q .; then pass "s1 already-at-release database backup written"; else fail "s1 already-at-release database backup written"; fi
+S1_BACKUP_ENV="$(find "$BKP" -name .env -print -quit 2>/dev/null)"
+if [ -n "$S1_BACKUP_ENV" ] && ! grep -q "SV_AUTHENTICATOR_PASSWORD" "$S1_BACKUP_ENV"; then
+  pass "s1 backup .env predates heal"
+else
+  fail "s1 backup .env predates heal"
+fi
+S1_BACKUP_TGZ="$(find "$BKP" -name secretvault-project.tgz -print -quit 2>/dev/null)"
+if [ -n "$S1_BACKUP_TGZ" ] && tar -xOzf "$S1_BACKUP_TGZ" ./bundled/postgres-init.sql 2>/dev/null | grep -q "$STAMPED_PW"; then
+  pass "s1 project backup predates heal"
+else
+  fail "s1 project backup predates heal"
+fi
 
 echo "== upgrade: extra local change beyond stamp stops =="
 make_upgrade_sandbox s2; stamp_template
@@ -483,10 +515,15 @@ pty_piped_plain() { # cwd answer logfile; PTY_API_SHA overrides the release
   ( PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" DOCKER_STUB_LOG="$SB/docker.log" \
       REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
       CURL_STUB_API_SHA="${PTY_API_SHA:-$HEAD_SHA}" HOME="$SB/home" \
+      DOCKER_STUB_LABEL_WORKING_DIR="${DOCKER_STUB_LABEL_WORKING_DIR:-}" \
+      DOCKER_STUB_LABEL_CONFIG_FILES="${DOCKER_STUB_LABEL_CONFIG_FILES:-}" \
       pty_run "$cwd" "$answer" "$log" env PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="" \
         REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
-        CURL_STUB_API_SHA="${PTY_API_SHA:-$HEAD_SHA}" HOME="$SB/home" SECRETVAULT_COMPOSE_MODE=bundled \
+        CURL_STUB_API_SHA="${PTY_API_SHA:-$HEAD_SHA}" HOME="$SB/home" \
+        SECRETVAULT_COMPOSE_MODE="${SECRETVAULT_COMPOSE_MODE:-bundled}" \
         DOCKER_STUB_LOG="$SB/docker.log" \
+        DOCKER_STUB_LABEL_WORKING_DIR="${DOCKER_STUB_LABEL_WORKING_DIR:-}" \
+        DOCKER_STUB_LABEL_CONFIG_FILES="${DOCKER_STUB_LABEL_CONFIG_FILES:-}" \
         bash -c 'cat "$1" | bash -s' _ "$REPO_ROOT/upgrade-server.sh" )
 }
 
@@ -563,6 +600,193 @@ printf "SECRETVAULT_MASTER_KEY='abc123'\nPOSTGRES_PASSWORD='pgpw'\nPGRST_JWT_SEC
 assert_ne "i8 exit non-zero" "$rc" 0
 assert_contains "i8 says could not load" "$SB/out.log" "could not load scripts/deploy-common.sh"
 assert_no_file "i8 no rendered file" "$APP/bundled/postgres-init.rendered.sql"
+
+# --- follow-up review fixes ------------------------------------------------
+write_bad_helper() {
+  local path="$1"
+  mkdir -p "$(dirname "$path")"
+  cat > "$path" <<'EOF'
+sv_env_value() { printf '%s' ""; }
+sv_env_is_bundled() { return 1; }
+sv_stamped_authenticator_password() { printf '%s' ""; }
+sv_authenticator_password() { printf '%s' ""; }
+sv_render_bundled_init() { return 1; }
+EOF
+}
+
+echo "== helper trust: piped upgrade ignores local helper even at matching HEAD =="
+make_upgrade_sandbox h1; stamp_template
+write_bad_helper "$APP/scripts/deploy-common.sh"
+"$REAL_GIT" -C "$APP" add scripts/deploy-common.sh
+"$REAL_GIT" -C "$APP" commit -qm "checkout with local helper"
+H1_SHA="$("$REAL_GIT" -C "$APP" rev-parse HEAD)"
+stamp_template
+run_upgrade_piped --ref "$H1_SHA" --yes; rc=$?
+assert_eq "h1 exit 0" "$rc" 0
+assert_contains "h1 helper fetched at release commit" "$SB/curl.log" "/$H1_SHA/scripts/deploy-common.sh"
+assert_contains "h1 fetched helper healed password" "$APP/.env" "SV_AUTHENTICATOR_PASSWORD='$STAMPED_PW'"
+assert_contains "h1 rendered carries password" "$APP/bundled/postgres-init.rendered.sql" "$STAMPED_PW"
+
+echo "== helper trust: file run ignores sibling helper outside its checkout =="
+make_upgrade_sandbox h2; stamp_template
+cp "$REPO_ROOT/upgrade-server.sh" "$SB/copied-upgrade.sh"
+write_bad_helper "$SB/scripts/deploy-common.sh"
+( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="" \
+    REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
+    SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+    timeout 60 bash "$SB/copied-upgrade.sh" --dir "$APP" --backup-dir "$BKP" --ref "$HEAD_SHA" --yes \
+    > "$SB/out.log" 2>&1 ); rc=$?
+assert_eq "h2 exit 0" "$rc" 0
+assert_contains "h2 sibling helper not used, fetched at ref" "$SB/curl.log" "/$HEAD_SHA/scripts/deploy-common.sh"
+assert_contains "h2 fetched helper healed password" "$APP/.env" "SV_AUTHENTICATOR_PASSWORD='$STAMPED_PW'"
+
+echo "== upgrade: Ctrl-C at confirmation leaves no lock, backup, or file change =="
+make_upgrade_sandbox c1; stamp_template
+FAKE_RELEASE="0123456789abcdef0123456789abcdef01234567"
+( PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="" \
+    REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
+    SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+    PTYRUN_WAIT_FOR="[y/N]" \
+    pty_run "$SB" "\x03" "$SB/out.log" bash "$REPO_ROOT/upgrade-server.sh" \
+      --dir "$APP" --backup-dir "$BKP" --ref "$FAKE_RELEASE" ); rc=$?
+assert_ne "c1 ctrl-C non-zero" "$rc" 0
+assert_no_file "c1 no lock/backup directory before confirmation" "$BKP"
+assert_untouched c1
+
+echo "== interactive: unrelated compose project with matching container name is not offered =="
+make_upgrade_sandbox d1
+mkdir -p "$SB/other"
+printf 'services:\n  unrelated:\n    image: busybox\n    container_name: secretvault-mcp\n' > "$SB/other/docker-compose.yml"
+printf 'FOO=bar\n' > "$SB/other/.env"
+PTY_API_SHA="$HEAD_SHA" DOCKER_STUB_LABEL_WORKING_DIR="$SB/other" \
+  DOCKER_STUB_LABEL_CONFIG_FILES="$SB/other/docker-compose.yml" \
+  pty_piped_plain "$SB/other" "q\n" "$SB/out.log"; rc=$?
+assert_ne "d1 unrelated project cancels non-zero" "$rc" 0
+assert_contains "d1 unrelated project not detected" "$SB/out.log" "No existing SecretVault install was detected"
+assert_not_contains "d1 unrelated project not offered" "$SB/out.log" "Existing SecretVault install(s) found"
+
+echo "== upgrade: compose labels from another directory are ignored =="
+make_upgrade_sandbox d2
+printf "SECRETVAULT_MASTER_KEY='abc123'\nSECRETVAULT_DATABASE_URL='postgresql://u:p@db:5432/x'\n" > "$APP/.env"
+mkdir -p "$SB/other"
+printf '# other\n' > "$SB/other/docker-compose.yml"
+SECRETVAULT_COMPOSE_MODE=auto DOCKER_STUB_LABEL_WORKING_DIR="$SB/other" \
+  DOCKER_STUB_LABEL_CONFIG_FILES="$SB/other/docker-compose.bundled.yml" \
+  run_upgrade --ref "$HEAD_SHA" --dry-run; rc=$?
+assert_eq "d2 exit 0" "$rc" 0
+assert_contains "d2 selected install is external" "$SB/out.log" "external PostgreSQL"
+assert_not_contains "d2 foreign labels ignored" "$SB/out.log" "bundled PostgreSQL Compose service"
+
+echo "== interactive: mistyped path re-prompts and relative path selects nested install =="
+make_upgrade_sandbox x6; stamp_template
+make_nested_install "$APP/secretvault"
+PTY_API_SHA="$NESTED_SHA" pty_piped_plain "$APP" "/no/such/install\nsecretvault\ny\n" "$SB/out.log"; rc=$?
+assert_eq "x6 exit 0" "$rc" 0
+assert_contains "x6 mistyped path reported" "$SB/out.log" "Cannot use '/no/such/install'"
+assert_contains "x6 relative path nested healed" "$APP/secretvault/bundled/postgres-init.sql" "__SV_AUTHENTICATOR_PASSWORD__"
+assert_contains "x6 outer untouched" "$APP/bundled/postgres-init.sql" "$STAMPED_PW"
+
+echo "== interactive: unreadable install location is reported unreadable =="
+make_upgrade_sandbox x7; stamp_template
+chmod 000 "$APP/.env"
+PTY_API_SHA="$HEAD_SHA" DOCKER_STUB_LABEL_WORKING_DIR="$APP" \
+  DOCKER_STUB_LABEL_CONFIG_FILES="$APP/docker-compose.yml" \
+  pty_piped_plain "$SB" "q\n" "$SB/out.log"; rc=$?
+chmod 600 "$APP/.env"
+assert_ne "x7 unreadable cancels non-zero" "$rc" 0
+assert_contains "x7 unreadable reported" "$SB/out.log" "unreadable"
+assert_not_contains "x7 not misdescribed as external" "$SB/out.log" "external PostgreSQL"
+assert_untouched x7
+
+echo "== interactive: typed unreadable path re-prompts as unreadable =="
+make_upgrade_sandbox x8; stamp_template
+chmod 000 "$APP/.env"
+PTY_API_SHA="$HEAD_SHA" pty_piped_plain "$SB" "$APP\nq\n" "$SB/out.log"; rc=$?
+chmod 600 "$APP/.env"
+assert_ne "x8 exit non-zero after q" "$rc" 0
+assert_contains "x8 typed unreadable reported" "$SB/out.log" "Cannot use '$APP': is unreadable"
+assert_untouched x8
+
+echo "== install: reconfigure external keeps existing secrets/settings (Enter keeps) =="
+SB="$WORK/i9"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cat > "$APP/.env" <<'ENV'
+SECRETVAULT_MASTER_KEY='abc123'
+SECRETVAULT_SUPABASE_URL='https://old.example.com'
+SECRETVAULT_SUPABASE_SERVICE_KEY='old-service-key'
+SECRETVAULT_DATABASE_URL='postgresql://olduser:old%40pass@db.old:6543/olddb?sslmode=require'
+SECRETVAULT_DATABASE_SSL='false'
+SECRETVAULT_PGRST_JWT_SECRET='oldjwtsecret'
+SECRETVAULT_UI_PASSWORD='oldadminpass'
+SECRETVAULT_ALLOWED_ORIGINS='https://old.example.com'
+SECRETVAULT_EGRESS_ALLOWLIST='https://api.old.example.com'
+SECRETVAULT_PUBLISH_HOST='127.0.0.1'
+ENV
+chmod 600 "$APP/.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" 'y\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n' "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_eq "i9 exit 0" "$rc" 0
+assert_contains "i9 master key preserved" "$APP/.env" "SECRETVAULT_MASTER_KEY='abc123'"
+assert_contains "i9 supabase url preserved" "$APP/.env" "SECRETVAULT_SUPABASE_URL='https://old.example.com'"
+assert_contains "i9 service key preserved" "$APP/.env" "SECRETVAULT_SUPABASE_SERVICE_KEY='old-service-key'"
+assert_contains "i9 db url preserved" "$APP/.env" "SECRETVAULT_DATABASE_URL='postgresql://olduser:old%40pass@db.old:6543/olddb?sslmode=require'"
+assert_contains "i9 db ssl preserved" "$APP/.env" "SECRETVAULT_DATABASE_SSL=false"
+assert_contains "i9 pgrst secret preserved" "$APP/.env" "SECRETVAULT_PGRST_JWT_SECRET='oldjwtsecret'"
+assert_contains "i9 admin password preserved" "$APP/.env" "SECRETVAULT_UI_PASSWORD='oldadminpass'"
+assert_contains "i9 allowed origins preserved" "$APP/.env" "SECRETVAULT_ALLOWED_ORIGINS='https://old.example.com'"
+assert_contains "i9 egress allowlist preserved" "$APP/.env" "SECRETVAULT_EGRESS_ALLOWLIST='https://api.old.example.com'"
+assert_not_contains "i9 example db host not written" "$APP/.env" "db.example.com"
+assert_not_contains "i9 example supabase url not written" "$APP/.env" "supabase.example.com"
+
+echo "== install: reconfigure Supabase keeps existing secrets/settings (Enter keeps) =="
+SB="$WORK/i10"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cat > "$APP/.env" <<'ENV'
+SECRETVAULT_MASTER_KEY='abc123'
+SECRETVAULT_SUPABASE_URL='https://old.supabase.co'
+SECRETVAULT_SUPABASE_SERVICE_KEY='old-service-key'
+SECRETVAULT_DATABASE_URL='postgresql://postgres:oldpass@db.old.supabase.co:5432/postgres'
+SECRETVAULT_DATABASE_SSL='true'
+SECRETVAULT_PGRST_JWT_SECRET='oldjwtsecret'
+SECRETVAULT_UI_PASSWORD='oldadminpass'
+SECRETVAULT_ALLOWED_ORIGINS='https://old.example.com'
+SECRETVAULT_EGRESS_ALLOWLIST=''
+SECRETVAULT_PUBLISH_HOST='127.0.0.1'
+ENV
+chmod 600 "$APP/.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" 'y\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n' "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_eq "i10 exit 0" "$rc" 0
+assert_contains "i10 supabase url preserved" "$APP/.env" "SECRETVAULT_SUPABASE_URL='https://old.supabase.co'"
+assert_contains "i10 service key preserved" "$APP/.env" "SECRETVAULT_SUPABASE_SERVICE_KEY='old-service-key'"
+assert_contains "i10 db url preserved" "$APP/.env" "SECRETVAULT_DATABASE_URL='postgresql://postgres:oldpass@db.old.supabase.co:5432/postgres'"
+assert_contains "i10 pgrst secret preserved" "$APP/.env" "SECRETVAULT_PGRST_JWT_SECRET='oldjwtsecret'"
+assert_contains "i10 admin password preserved" "$APP/.env" "SECRETVAULT_UI_PASSWORD='oldadminpass'"
+assert_not_contains "i10 example supabase url not written" "$APP/.env" "supabase.example.com"
+
+echo "== upgrade: --backup-dir canonicalized before inside-install check =="
+make_upgrade_sandbox v1
+( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="" \
+    REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
+    SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+    timeout 60 bash "$REPO_ROOT/upgrade-server.sh" --dir "$APP" --backup-dir "./app/backups" \
+      --ref "$HEAD_SHA" --dry-run > "$SB/out.log" 2>&1 ); rc=$?
+assert_ne "v1 relative inside backup dir rejected" "$rc" 0
+assert_contains "v1 says outside install" "$SB/out.log" "backup directory must be outside the deployment directory"
+assert_no_file "v1 no inside backup dir created" "$APP/backups"
+ln -s "$APP" "$SB/link-to-app"
+( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="" \
+    REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
+    SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+    timeout 60 bash "$REPO_ROOT/upgrade-server.sh" --dir "$APP" --backup-dir "$SB/link-to-app/backups" \
+      --ref "$HEAD_SHA" --dry-run > "$SB/out.log" 2>&1 ); rc=$?
+assert_ne "v1 symlink inside backup dir rejected" "$rc" 0
+assert_contains "v1 symlink says outside install" "$SB/out.log" "backup directory must be outside the deployment directory"
+assert_no_file "v1 no symlink backup dir created" "$APP/backups"
 
 echo ""
 echo "passed: $PASS_N  failed: $FAIL_N"

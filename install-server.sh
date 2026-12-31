@@ -34,23 +34,39 @@ case "$SV_SCRIPT_PATH" in
 esac
 unset _sv_dir
 
-# Load scripts/deploy-common.sh, shared with upgrade-server.sh. Lookup order:
-# next to this script (file runs: same tree as the installer file), then the
-# checkout dir ($1) only when provably at ref ($2) — its HEAD equals ref, or
-# it has no .git (tarball) — then a fetch at ref. Callers pass the checkout's
-# actual commit (or the pinned release ref), so helper and installer agree.
-# A failed or partial fetch returns 1 before anything is sourced.
+# Load scripts/deploy-common.sh, shared with upgrade-server.sh. A local copy
+# is trusted only when this script is a file in its own clean Git checkout and
+# the helper is tracked, unmodified, in that same checkout. Piped runs and
+# copied scripts always fetch the helper from the resolved commit ($2), never
+# from the caller's current directory or a mutable branch. Callers pass the
+# checkout's actual commit (or the pinned release ref), so helper and installer
+# agree. A failed or partial fetch returns 1 before anything is sourced.
 # SECRETVAULT_RAW_BASE_URL overrides the raw-content base (mirrors/tests).
 load_deploy_common() {
-  local checkout_dir="${1:-$PWD}" ref="${2:-main}" dir="" tmp="" head=""
+  local checkout_dir="${1:-$PWD}" ref="${2:-main}" dir="" tmp="" top="" top_real="" dir_real=""
   local raw_base="${SECRETVAULT_RAW_BASE_URL:-https://raw.githubusercontent.com/itsaygea/secretvault}"
-  if [ -n "$SV_SCRIPT_PATH" ]; then
+  # A local helper is trusted only when this script is a real file inside its
+  # own clean Git checkout and the helper is tracked, unmodified, in that same
+  # checkout. Piped runs (and copied scripts) always fetch the helper from the
+  # resolved release commit.
+  if [ -n "$SV_SCRIPT_PATH" ] && [ -f "$SV_SCRIPT_PATH" ] && [ ! -L "$SV_SCRIPT_PATH" ]; then
     dir="$(dirname -- "$SV_SCRIPT_PATH")"
-    if [ -f "$dir/scripts/deploy-common.sh" ]; then . "$dir/scripts/deploy-common.sh"; return 0; fi
-  fi
-  if [ -f "$checkout_dir/scripts/deploy-common.sh" ]; then
-    head="$(git -C "$checkout_dir" rev-parse HEAD 2>/dev/null || true)"
-    if [ "$head" = "$ref" ] || [ -z "$head" ]; then . "$checkout_dir/scripts/deploy-common.sh"; return 0; fi
+    if [ -f "$dir/scripts/deploy-common.sh" ] && [ ! -L "$dir/scripts/deploy-common.sh" ]; then
+      top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || true)"
+      if [ -n "$top" ] && [ -d "$top" ]; then
+        top_real="$(cd -- "$top" 2>/dev/null && pwd -P || true)"
+        dir_real="$(cd -- "$dir" 2>/dev/null && pwd -P || true)"
+        local script_name=""
+        script_name="$(basename -- "$SV_SCRIPT_PATH")"
+        if [ -n "$top_real" ] && [ "$top_real" = "$dir_real" ] && \
+           git -C "$dir" rev-parse --verify HEAD >/dev/null 2>&1 && \
+           git -C "$dir" ls-files --error-unmatch -- "$script_name" scripts/deploy-common.sh >/dev/null 2>&1 && \
+           git -C "$dir" diff --quiet HEAD -- "$script_name" scripts/deploy-common.sh 2>/dev/null; then
+          . "$dir/scripts/deploy-common.sh"
+          return 0
+        fi
+      fi
+    fi
   fi
   case "$ref" in *[!A-Za-z0-9._/-]*|*..*|/*|-*) return 1 ;; esac
   command -v curl >/dev/null 2>&1 || return 1
@@ -140,14 +156,23 @@ prompt_with_default() {
   fi
 }
 
-# Helper to read silent/hidden input (prints result to stdout, no eval)
+# Helper to read silent/hidden input (prints result to stdout, no eval).
+# Optional second arg is the existing value kept when the user presses Enter.
 prompt_password() {
   local prompt="$1"
+  local default_val="${2:-}"
   local input
-  read -srp "$(echo -e "${BOLD}${prompt}${RESET}: ")" input < /dev/tty
+  if [ -n "$default_val" ]; then
+    read -srp "$(echo -e "${BOLD}${prompt}${RESET} [${YELLOW}keep current${RESET}]: ")" input < /dev/tty
+  else
+    read -srp "$(echo -e "${BOLD}${prompt}${RESET}: ")" input < /dev/tty
+  fi
   # Newline goes to stderr: this function's stdout is captured by callers, so
   # an stdout newline here would become a leading newline in every value.
   echo "" >&2
+  if [ -z "$input" ] && [ -n "$default_val" ]; then
+    input="$default_val"
+  fi
   echo "$input"
 }
 
@@ -165,6 +190,71 @@ url_encode() {
     esac
   done
   printf '%s' "$encoded"
+}
+
+# Percent-decode a URI component (inverse of url_encode).
+url_decode_component() {
+  local encoded="$1"
+  local decoded=""
+  local index=0
+  local char="" hex="" byte=""
+  while [ "$index" -lt "${#encoded}" ]; do
+    char="${encoded:index:1}"
+    if [ "$char" = '%' ] && [ "$((index + 2))" -lt "${#encoded}" ]; then
+      hex="${encoded:index+1:2}"
+      if [[ "$hex" =~ ^[0-9a-fA-F]{2}$ ]]; then
+        printf -v byte '%b' "\\x${hex}"
+        decoded+="$byte"
+        index=$((index + 3))
+        continue
+      fi
+    fi
+    decoded+="$char"
+    index=$((index + 1))
+  done
+  printf '%s' "$decoded"
+}
+
+# Parse an existing postgres:// URL into EXISTING_DB_* defaults for reconfigure.
+parse_existing_database_url() {
+  local url="$1" rest="" authority="" path="" userinfo="" hostport=""
+  EXISTING_DB_USER=""
+  EXISTING_DB_PASS=""
+  EXISTING_DB_HOST=""
+  EXISTING_DB_PORT=""
+  EXISTING_DB_NAME=""
+  [[ "$url" =~ ^postgres(ql)?:// ]] || return 0
+  rest="${url#*://}"
+  rest="${rest%%\?*}"
+  authority="${rest%%/*}"
+  if [ "$authority" != "$rest" ]; then
+    path="${rest#*/}"
+    path="${path%%/*}"
+  fi
+  if [[ "$authority" == *@* ]]; then
+    userinfo="${authority%@*}"
+    hostport="${authority##*@}"
+  else
+    hostport="$authority"
+  fi
+  if [ -n "$userinfo" ]; then
+    if [[ "$userinfo" == *:* ]]; then
+      EXISTING_DB_USER="$(url_decode_component "${userinfo%%:*}")"
+      EXISTING_DB_PASS="$(url_decode_component "${userinfo#*:}")"
+    else
+      EXISTING_DB_USER="$(url_decode_component "$userinfo")"
+    fi
+  fi
+  if [[ "$hostport" == \[*\]:* ]]; then
+    EXISTING_DB_HOST="${hostport%:*}"
+    EXISTING_DB_PORT="${hostport##*:}"
+  elif [[ "$hostport" == *:* ]]; then
+    EXISTING_DB_HOST="${hostport%:*}"
+    EXISTING_DB_PORT="${hostport##*:}"
+  else
+    EXISTING_DB_HOST="$hostport"
+  fi
+  EXISTING_DB_NAME="$(url_decode_component "$path")"
 }
 
 # Validate a numeric port is within 1-65535
@@ -337,6 +427,19 @@ load_deploy_common "$PWD" "$HELPER_REF" || {
 ENV_FILE=".env"
 PRESERVE_MASTER_KEY=""
 EXISTING_ADMIN_PASS=""
+EXISTING_SUPABASE_URL=""
+EXISTING_SUPABASE_SERVICE_KEY=""
+EXISTING_DATABASE_URL=""
+EXISTING_DB_SSL=""
+EXISTING_PGRST_JWT_SECRET=""
+EXISTING_ALLOWED_ORIGINS=""
+EXISTING_EGRESS_ALLOWLIST=""
+EXISTING_PUBLISH_HOST=""
+EXISTING_DB_USER=""
+EXISTING_DB_PASS=""
+EXISTING_DB_HOST=""
+EXISTING_DB_PORT=""
+EXISTING_DB_NAME=""
 
 if [ -f "$ENV_FILE" ]; then
   echo -e "${YELLOW}Notice: Existing .env configuration file detected.${RESET}"
@@ -348,6 +451,15 @@ if [ -f "$ENV_FILE" ]; then
   fi
 
   EXISTING_ADMIN_PASS="$(sv_env_value "$ENV_FILE" SECRETVAULT_UI_PASSWORD || true)"
+  EXISTING_SUPABASE_URL="$(sv_env_value "$ENV_FILE" SECRETVAULT_SUPABASE_URL || true)"
+  EXISTING_SUPABASE_SERVICE_KEY="$(sv_env_value "$ENV_FILE" SECRETVAULT_SUPABASE_SERVICE_KEY || true)"
+  EXISTING_DATABASE_URL="$(sv_env_value "$ENV_FILE" SECRETVAULT_DATABASE_URL || true)"
+  EXISTING_DB_SSL="$(sv_env_value "$ENV_FILE" SECRETVAULT_DATABASE_SSL || true)"
+  EXISTING_PGRST_JWT_SECRET="$(sv_env_value "$ENV_FILE" SECRETVAULT_PGRST_JWT_SECRET || true)"
+  EXISTING_ALLOWED_ORIGINS="$(sv_env_value "$ENV_FILE" SECRETVAULT_ALLOWED_ORIGINS || true)"
+  EXISTING_EGRESS_ALLOWLIST="$(sv_env_value "$ENV_FILE" SECRETVAULT_EGRESS_ALLOWLIST || true)"
+  EXISTING_PUBLISH_HOST="$(sv_env_value "$ENV_FILE" SECRETVAULT_PUBLISH_HOST || true)"
+  parse_existing_database_url "$EXISTING_DATABASE_URL"
 
   read -rp "$(echo -e "${BOLD}Do you want to update configuration settings? [y/N]${RESET}: ")" UPDATE_CFG < /dev/tty
   if [[ ! "$UPDATE_CFG" =~ ^[Yy]$ ]]; then
@@ -435,7 +547,15 @@ echo -e "  ${BOLD}1) Bundled Local PostgreSQL (Recommended)${RESET} — zero-dep
 echo "     (local postgres:16-alpine + PostgREST, runs entirely in Docker Compose)"
 echo "  2) Existing PostgreSQL — Homelab, Neon, RDS, ElephantSQL, etc."
 echo "  3) Supabase Cloud — Project URL + service_role key + direct connection URI"
-BACKEND_OPTION=$(prompt_with_default "Select backend" "1")
+# Existing installs keep their backend when the operator presses Enter.
+DEFAULT_BACKEND="1"
+if [ -f "$ENV_FILE" ] && ! sv_env_is_bundled "$ENV_FILE"; then
+  DEFAULT_BACKEND="2"
+  case "$EXISTING_SUPABASE_URL" in
+    *supabase.co*|*supabase.*) DEFAULT_BACKEND="3" ;;
+  esac
+fi
+BACKEND_OPTION=$(prompt_with_default "Select backend" "$DEFAULT_BACKEND")
 
 # Mode flag drives .env contents + which compose files load later.
 BUNDLED_MODE=false
@@ -498,33 +618,45 @@ case "$BACKEND_OPTION" in
     echo "1) Guided setup (Enter Host, Port, User, Password, DB Name)"
     echo "2) Enter full PostgreSQL connection URL"
     DB_OPTION=$(prompt_with_default "Select option" "1")
+    DB_HOST_DEFAULT="${EXISTING_DB_HOST:-db.example.com}"
+    DB_PORT_DEFAULT="${EXISTING_DB_PORT:-5432}"
+    DB_USER_DEFAULT="${EXISTING_DB_USER:-supabase_admin}"
+    DB_NAME_DEFAULT="${EXISTING_DB_NAME:-postgres}"
+    DB_SSL_DEFAULT="${EXISTING_DB_SSL:-true}"
 
     if [ "$DB_OPTION" = "1" ]; then
-      DB_HOST=$(prompt_with_default "PostgreSQL Host" "db.example.com")
-      DB_PORT=$(prompt_with_default "PostgreSQL Port" "5432")
+      DB_HOST=$(prompt_with_default "PostgreSQL Host" "$DB_HOST_DEFAULT")
+      DB_PORT=$(prompt_with_default "PostgreSQL Port" "$DB_PORT_DEFAULT")
       while ! validate_port "$DB_PORT"; do
         echo -e "${RED}Error: Port must be a number between 1 and 65535.${RESET}" >&2
-        DB_PORT=$(prompt_with_default "PostgreSQL Port" "5432")
+        DB_PORT=$(prompt_with_default "PostgreSQL Port" "$DB_PORT_DEFAULT")
       done
-      DB_USER=$(prompt_with_default "PostgreSQL User" "supabase_admin")
-      DB_PASS=$(prompt_password     "PostgreSQL Password")
-      DB_NAME=$(prompt_with_default "PostgreSQL Database Name" "postgres")
-      DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "true")
+      DB_USER=$(prompt_with_default "PostgreSQL User" "$DB_USER_DEFAULT")
+      DB_PASS=$(prompt_password     "PostgreSQL Password" "$EXISTING_DB_PASS")
+      DB_NAME=$(prompt_with_default "PostgreSQL Database Name" "$DB_NAME_DEFAULT")
+      DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
       while ! validate_boolean "$DB_SSL"; do
         echo -e "${RED}Error: Must be 'true' or 'false'.${RESET}" >&2
-        DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "true")
+        DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
       done
 
-      encoded_user=$(url_encode "$DB_USER")
-      encoded_pass=$(url_encode "$DB_PASS")
-      encoded_db=$(url_encode "$DB_NAME")
-      DATABASE_URL="postgresql://${encoded_user}:${encoded_pass}@${DB_HOST}:${DB_PORT}/${encoded_db}"
+      if [ -n "$EXISTING_DATABASE_URL" ] && \
+         [ "$DB_HOST" = "$DB_HOST_DEFAULT" ] && [ "$DB_PORT" = "$DB_PORT_DEFAULT" ] && \
+         [ "$DB_USER" = "$DB_USER_DEFAULT" ] && [ "$DB_PASS" = "$EXISTING_DB_PASS" ] && \
+         [ "$DB_NAME" = "$DB_NAME_DEFAULT" ]; then
+        DATABASE_URL="$EXISTING_DATABASE_URL"
+      else
+        encoded_user=$(url_encode "$DB_USER")
+        encoded_pass=$(url_encode "$DB_PASS")
+        encoded_db=$(url_encode "$DB_NAME")
+        DATABASE_URL="postgresql://${encoded_user}:${encoded_pass}@${DB_HOST}:${DB_PORT}/${encoded_db}"
+      fi
     else
-      DATABASE_URL=$(prompt_password "Enter full PostgreSQL URL")
-      DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "true")
+      DATABASE_URL=$(prompt_password "Enter full PostgreSQL URL" "$EXISTING_DATABASE_URL")
+      DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
       while ! validate_boolean "$DB_SSL"; do
         echo -e "${RED}Error: Must be 'true' or 'false'.${RESET}" >&2
-        DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "true")
+        DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
       done
     fi
 
@@ -536,20 +668,21 @@ case "$BACKEND_OPTION" in
     echo "SECRETVAULT_SUPABASE_URL is the HTTPS Web / REST API endpoint (PostgREST)."
     echo "(For Supabase Cloud: https://your-project.supabase.co ; for self-hosted"
     echo " PostgREST pointing at the database above, enter its URL.)"
-    SUPABASE_URL=$(prompt_with_default "PostgREST / Supabase REST URL" "https://supabase.example.com")
+    SUPABASE_URL_DEFAULT="${EXISTING_SUPABASE_URL:-https://supabase.example.com}"
+    SUPABASE_URL=$(prompt_with_default "PostgREST / Supabase REST URL" "$SUPABASE_URL_DEFAULT")
     while ! validate_url "$SUPABASE_URL"; do
       echo -e "${RED}Error: Must be a valid http(s) URL.${RESET}" >&2
-      SUPABASE_URL=$(prompt_with_default "PostgREST / Supabase REST URL" "https://supabase.example.com")
+      SUPABASE_URL=$(prompt_with_default "PostgREST / Supabase REST URL" "$SUPABASE_URL_DEFAULT")
     done
     echo -e "\nSECRETVAULT_SUPABASE_SERVICE_KEY is the administrative service_role JWT key."
-    SECRETVAULT_SUPABASE_SERVICE_KEY=$(prompt_password "Supabase Service Role Key")
+    SECRETVAULT_SUPABASE_SERVICE_KEY=$(prompt_password "Supabase Service Role Key" "$EXISTING_SUPABASE_SERVICE_KEY")
     if [ -z "$SECRETVAULT_SUPABASE_SERVICE_KEY" ]; then
       echo -e "${RED}Error: Supabase Service Role Key cannot be empty.${RESET}" >&2
       exit 1
     fi
     echo -e "\nSECRETVAULT_PGRST_JWT_SECRET is the PostgREST JWT secret the app uses to mint per-request tenant tokens."
     echo "(Self-hosted PostgREST: its PGRST_JWT_SECRET; Supabase project: the API JWT secret.)"
-    SECRETVAULT_PGRST_JWT_SECRET=$(prompt_password "PostgREST JWT Secret")
+    SECRETVAULT_PGRST_JWT_SECRET=$(prompt_password "PostgREST JWT Secret" "$EXISTING_PGRST_JWT_SECRET")
     if [ -z "$SECRETVAULT_PGRST_JWT_SECRET" ]; then
       echo -e "${RED}Error: PostgREST JWT Secret cannot be empty.${RESET}" >&2
       exit 1
@@ -559,22 +692,23 @@ case "$BACKEND_OPTION" in
     echo -e "${CYAN}--- Step 3: Supabase Cloud Connectivity ---${RESET}"
     echo "SECRETVAULT_SUPABASE_URL is the HTTPS Web / REST API endpoint for your Supabase project."
     echo "(e.g., https://supabase.example.com or https://your-project.supabase.co)"
-    SUPABASE_URL=$(prompt_with_default "Supabase API URL" "https://supabase.example.com")
+    SUPABASE_URL_DEFAULT="${EXISTING_SUPABASE_URL:-https://supabase.example.com}"
+    SUPABASE_URL=$(prompt_with_default "Supabase API URL" "$SUPABASE_URL_DEFAULT")
     while ! validate_url "$SUPABASE_URL"; do
       echo -e "${RED}Error: Must be a valid http(s) URL.${RESET}" >&2
-      SUPABASE_URL=$(prompt_with_default "Supabase API URL" "https://supabase.example.com")
+      SUPABASE_URL=$(prompt_with_default "Supabase API URL" "$SUPABASE_URL_DEFAULT")
     done
 
     echo -e "\nSECRETVAULT_SUPABASE_SERVICE_KEY is the administrative service_role JWT key."
     echo "(Found in Supabase Dashboard > Settings > API > service_role key)"
-    SECRETVAULT_SUPABASE_SERVICE_KEY=$(prompt_password "Supabase Service Role Key")
+    SECRETVAULT_SUPABASE_SERVICE_KEY=$(prompt_password "Supabase Service Role Key" "$EXISTING_SUPABASE_SERVICE_KEY")
     if [ -z "$SECRETVAULT_SUPABASE_SERVICE_KEY" ]; then
       echo -e "${RED}Error: Supabase Service Role Key cannot be empty.${RESET}" >&2
       exit 1
     fi
     echo -e "\nSECRETVAULT_PGRST_JWT_SECRET is the raw JWT secret the app uses to mint per-request tenant tokens."
     echo "(Found in Supabase Dashboard > Settings > API > JWT secret.)"
-    SECRETVAULT_PGRST_JWT_SECRET=$(prompt_password "PostgREST JWT Secret")
+    SECRETVAULT_PGRST_JWT_SECRET=$(prompt_password "PostgREST JWT Secret" "$EXISTING_PGRST_JWT_SECRET")
     if [ -z "$SECRETVAULT_PGRST_JWT_SECRET" ]; then
       echo -e "${RED}Error: PostgREST JWT Secret cannot be empty.${RESET}" >&2
       exit 1
@@ -583,15 +717,16 @@ case "$BACKEND_OPTION" in
     echo -e "\n${CYAN}--- Step 4: Supabase Direct PostgreSQL Connection ---${RESET}"
     echo "Direct connection string for startup schema migrations (Supabase Dashboard"
     echo "> Settings > Database > Connection string, URI mode)."
-    DATABASE_URL=$(prompt_password "Enter Supabase direct PostgreSQL URL")
+    DATABASE_URL=$(prompt_password "Enter Supabase direct PostgreSQL URL" "$EXISTING_DATABASE_URL")
     if [ -z "$DATABASE_URL" ]; then
       echo -e "${RED}Error: Database URL cannot be empty.${RESET}" >&2
       exit 1
     fi
-    DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "true")
+    DB_SSL_DEFAULT="${EXISTING_DB_SSL:-true}"
+    DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
     while ! validate_boolean "$DB_SSL"; do
       echo -e "${RED}Error: Must be 'true' or 'false'.${RESET}" >&2
-      DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "true")
+      DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
     done
     ;;
   *)
@@ -643,7 +778,7 @@ fi
 echo -e "${CYAN}--- Step 6: Web UI & Proxy Options ---${RESET}"
 echo -e "${CYAN}Allowed Origins (CORS): the final HTTPS URL(s) users reach the Web UI through"
 echo -e "(e.g. behind Caddy / Nginx). Plaintext http://localhost is fine for local-only testing.${RESET}"
-ALLOWED_ORIGINS=$(prompt_with_default "Allowed Origins (CORS)" "https://vault.example.com")
+ALLOWED_ORIGINS=$(prompt_with_default "Allowed Origins (CORS)" "${EXISTING_ALLOWED_ORIGINS:-https://vault.example.com}")
 
 # ── Egress allowlist (SV-058) ──────────────────────────────────────────────
 # The previous prompt implied an empty value meant unrestricted access, which
@@ -665,7 +800,7 @@ echo -e "additionally opt a destination into private-network mode (RFC1918 / loo
 echo -e "treat admin-created destinations as an explicit override of this boundary.${RESET}"
 echo -e "${BOLD}Enter a comma-separated list of exact HTTPS origins to permit for non-admins.${RESET}"
 echo -e "${CYAN}Recommended: leave empty for a strict default-deny, then add origins as needed.${RESET}"
-EGRESS_ALLOWLIST=$(prompt_with_default "Permitted non-admin origins (empty = default-deny)" "")
+EGRESS_ALLOWLIST=$(prompt_with_default "Permitted non-admin origins (empty = default-deny)" "${EXISTING_EGRESS_ALLOWLIST:-}")
 
 echo ""
 echo -e "${BOLD}Resulting egress boundary:${RESET}"
@@ -696,7 +831,7 @@ echo -e "must go through a TLS-terminating reverse proxy (Caddy / Nginx / Tailsc
 echo -e "— see docker-compose.caddy.yml and docs/install.md. Exposing plaintext HTTP on a"
 echo -e "non-loopback interface would leak passwords, session tokens, setup codes, and"
 echo -e "step-up data over the network.${RESET}"
-PUBLISH_HOST=$(prompt_with_default "Host-side publish address for port 3004" "127.0.0.1")
+PUBLISH_HOST=$(prompt_with_default "Host-side publish address for port 3004" "${EXISTING_PUBLISH_HOST:-127.0.0.1}")
 
 EXTERNAL_PLAINTEXT="false"
 if [ "$PUBLISH_HOST" != "127.0.0.1" ] && [ "$PUBLISH_HOST" != "::1" ] && [ "$PUBLISH_HOST" != "localhost" ]; then

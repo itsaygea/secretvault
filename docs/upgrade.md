@@ -83,12 +83,13 @@ HA PostgreSQL), and the Caddy overlay. It never enables the bundled overlay for
 an external database. Untracked files are preserved unless the requested Git
 release would overwrite one. Arbitrary tracked edits are refused; if a prior
 rsync already placed the exact requested release on disk, the updater adopts
-the Git metadata without overwriting files. Backups are written beside the
-deployment in a timestamped directory with a `SHA256SUMS` manifest. The updater
-does not print `.env` or database values. One exception: if the deployment is
-already at the requested release, the updater re-applies it without taking a
-backup, and its failure message says so instead of pointing at a backup
-directory that was never created.
+the Git metadata without overwriting files. Backups (`.env`, project tree,
+database, globals, and a `SHA256SUMS` manifest) are written beside the
+deployment in a timestamped directory before any change on every path,
+including when the deployment is already at the requested release and is being
+re-applied. The updater does not print `.env` or database values. Nothing on
+disk (lock file, backup directory, `.env`, or checkout) is created before the
+confirmation prompt; declining or pressing Ctrl-C leaves no trace.
 
 For an older checkout that does not yet contain the updater, the piped form
 below works directly against it. Preview first with `--dry-run` if you like:
@@ -108,11 +109,14 @@ An old bundled install — including one whose tracked
 is fixed by the updater alone; there is no separate manual heal step.
 
 Interactive (recommended at a terminal) — no arguments needed. The updater
-detects existing installs (current directory, the running containers'
-Compose labels, and common locations such as `/opt/secretvault`), shows each
-folder with its database mode and current commit next to the target release,
-and asks you to confirm the preselected install, pick another by number, or
-type a path — then confirms the plan before changing anything:
+detects real SecretVault installs in the current directory, the running
+SecretVault containers' Compose working directory, and common locations such
+as `/opt/secretvault` (ignoring unrelated Compose projects and reporting
+unreadable locations as unreadable), shows each folder with its database mode
+and current commit next to the target release, and asks you to confirm the
+preselected install, pick another by number, or type a path (re-prompting after
+a mistyped or unreadable path) — then confirms the plan before changing
+anything:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/upgrade-server.sh | bash

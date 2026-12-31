@@ -75,6 +75,12 @@ export async function handleSecretCli(argv: string[] = process.argv.slice(2)): P
 
   const subcommand = args[0] || "list";
 
+  if (["create", "add", "rotate", "delete", "rm"].includes(subcommand) && !process.stdin.isTTY) {
+    console.error(`\x1b[1;31mError: 'secretvault secret ${subcommand}' requires an interactive terminal on stdin.\x1b[0m`);
+    console.error("Run it from a terminal so prompts and secret input can be handled safely.");
+    process.exit(1);
+  }
+
   const urlIdx = args.indexOf("--url");
   const keyIdx = args.indexOf("--client-key") !== -1
     ? args.indexOf("--client-key")
