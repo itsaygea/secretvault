@@ -425,7 +425,9 @@ load_deploy_common "$PWD" "$HELPER_REF" || {
 # 3. Check Existing Configuration (.env)
 # ------------------------------------------------------------------------------
 ENV_FILE=".env"
+ENV_EXISTED=false
 PRESERVE_MASTER_KEY=""
+EXISTING_MASTER_KEY_FILE=""
 EXISTING_ADMIN_PASS=""
 EXISTING_SUPABASE_URL=""
 EXISTING_SUPABASE_SERVICE_KEY=""
@@ -442,12 +444,23 @@ EXISTING_DB_PORT=""
 EXISTING_DB_NAME=""
 
 if [ -f "$ENV_FILE" ]; then
+  ENV_EXISTED=true
   echo -e "${YELLOW}Notice: Existing .env configuration file detected.${RESET}"
 
   EXISTING_KEY="$(sv_env_value "$ENV_FILE" SECRETVAULT_MASTER_KEY || true)"
   if [ -n "$EXISTING_KEY" ]; then
     PRESERVE_MASTER_KEY="$EXISTING_KEY"
     echo -e "${GREEN}✓ Preserving existing master key from .env file.${RESET}"
+  fi
+  # A key-file reference is an existing master key too: never generate one
+  # (or write a SECRETVAULT_MASTER_KEY line next to it — the app fails
+  # closed on both being set).
+  EXISTING_MASTER_KEY_FILE="$(sv_env_value "$ENV_FILE" SECRETVAULT_MASTER_KEY_FILE || true)"
+  if [ -z "$EXISTING_MASTER_KEY_FILE" ]; then
+    EXISTING_MASTER_KEY_FILE="$(sv_env_value "$ENV_FILE" MASTER_KEY_FILE || true)"
+  fi
+  if [ -n "$EXISTING_MASTER_KEY_FILE" ]; then
+    echo -e "${GREEN}✓ Preserving existing master key file reference from .env file.${RESET}"
   fi
 
   EXISTING_ADMIN_PASS="$(sv_env_value "$ENV_FILE" SECRETVAULT_UI_PASSWORD || true)"
@@ -509,7 +522,7 @@ echo -e "\n${CYAN}--- Step 1: Master Encryption Key Setup ---${RESET}"
 MASTER_KEY="$PRESERVE_MASTER_KEY"
 NEWLY_GENERATED_MASTER_KEY=false
 
-if [ -z "$MASTER_KEY" ]; then
+if [ -z "$MASTER_KEY" ] && [ -z "$EXISTING_MASTER_KEY_FILE" ]; then
   echo "The Master Key encrypts all stored secrets using AES-256-GCM."
   echo "1) Automatically generate a random 32-byte key (Recommended)"
   echo "2) Manually enter an existing 64-character hex master key"
@@ -857,19 +870,12 @@ fi
 # ------------------------------------------------------------------------------
 echo -e "\n${BOLD}Writing .env configuration file...${RESET}"
 
-ENV_TMP="${ENV_FILE}.tmp"
+ENV_TMP=""
 
-# Backup existing .env if present
-if [ -f "$ENV_FILE" ]; then
-  ENV_BACKUP="${ENV_FILE}.backup"
-  cp "$ENV_FILE" "$ENV_BACKUP"
-  chmod 600 "$ENV_BACKUP"
-  echo -e "${GREEN}✓ Existing .env backed up to .env.backup${RESET}"
-fi
-
-# Clean up temp file on exit
+# Clean up temp file on exit. Until the atomic rename below, the original
+# .env is never touched: a failure or Ctrl-C leaves it byte-identical.
 cleanup_env_tmp() {
-  rm -f "$ENV_TMP"
+  if [ -n "$ENV_TMP" ]; then rm -f "$ENV_TMP"; fi
 }
 trap cleanup_env_tmp EXIT
 
@@ -884,6 +890,61 @@ env_quote() {
 # Set restrictive umask so temp file is created with 600-equivalent perms
 umask 077
 
+if [ "$ENV_EXISTED" = true ]; then
+  # Reconfigure an existing .env in place — never regenerate it from a key
+  # list (that dropped unknown keys, comments, and TLS/PORT settings).
+  # Copy it first (timestamped, 0600), edit only the settings whose value
+  # actually changed in a temp file in the same directory, preserve the
+  # original mode, then atomically rename over the original. Enter at a
+  # prompt keeps the current value, so unchanged keys are not rewritten.
+  ENV_BACKUP="$(sv_env_backup "$ENV_FILE")" || {
+    echo -e "${RED}Error: could not back up existing .env; aborting without changes.${RESET}" >&2
+    exit 1
+  }
+  echo -e "${GREEN}✓ Existing .env backed up to ${ENV_BACKUP}${RESET}"
+  ENV_UPDATES=()
+  if [ -z "$EXISTING_MASTER_KEY_FILE" ]; then
+    ENV_UPDATES+=("SECRETVAULT_MASTER_KEY=$MASTER_KEY")
+  fi
+  ENV_UPDATES+=(
+    "SECRETVAULT_SUPABASE_URL=$SUPABASE_URL"
+    "SECRETVAULT_SUPABASE_SERVICE_KEY=$SECRETVAULT_SUPABASE_SERVICE_KEY"
+    "SECRETVAULT_DATABASE_URL=$DATABASE_URL"
+    "SECRETVAULT_DATABASE_SSL=${DB_SSL:-true}"
+    "SECRETVAULT_PGRST_JWT_SECRET=$SECRETVAULT_PGRST_JWT_SECRET"
+    "SECRETVAULT_UI_PASSWORD=$ADMIN_PASS"
+    "SECRETVAULT_ALLOWED_ORIGINS=$ALLOWED_ORIGINS"
+    "SECRETVAULT_EGRESS_ALLOWLIST=$EGRESS_ALLOWLIST"
+    "SECRETVAULT_PUBLISH_HOST=$PUBLISH_HOST"
+  )
+  if [ "$EXTERNAL_PLAINTEXT" = true ]; then
+    ENV_UPDATES+=(
+      "SECRETVAULT_ALLOW_PLAINTEXT_EXTERNAL=1"
+      "SECRETVAULT_ALLOW_PLAINTEXT_EXTERNAL_CONFIRM=I-know-this-is-insecure"
+    )
+  else
+    # Blank stale flags a previous run confirmed (no-op when absent).
+    ENV_UPDATES+=(
+      "SECRETVAULT_ALLOW_PLAINTEXT_EXTERNAL="
+      "SECRETVAULT_ALLOW_PLAINTEXT_EXTERNAL_CONFIRM="
+    )
+  fi
+  if [ "$BUNDLED_MODE" = true ]; then
+    ENV_UPDATES+=(
+      "POSTGRES_DB=$POSTGRES_DB"
+      "POSTGRES_USER=$POSTGRES_USER"
+      "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
+      "PGRST_JWT_SECRET=$PGRST_JWT_SECRET"
+      "SV_AUTHENTICATOR_PASSWORD=$SV_AUTHENTICATOR_PASSWORD"
+    )
+  fi
+  ENV_TMP="$(mktemp ./.env.tmp.XXXXXX)"
+  sv_env_apply "$ENV_FILE" "$ENV_TMP" "${ENV_UPDATES[@]}"
+  chmod "$(sv_file_mode "$ENV_FILE")" "$ENV_TMP"
+  mv "$ENV_TMP" "$ENV_FILE"
+  echo -e "${GREEN}✓ .env updated in place (only changed settings rewritten — comments and unknown keys preserved).${RESET}"
+else
+ENV_TMP="$(mktemp ./.env.tmp.XXXXXX)"
 {
   printf '# ── SecretVault Master Encryption Key ─────────────────────────────────\n'
   printf "SECRETVAULT_MASTER_KEY=%s\n" "$(env_quote "$MASTER_KEY")"
@@ -935,10 +996,11 @@ umask 077
   fi
 } > "$ENV_TMP"
 
-# Atomic replace
+# Atomic replace (temp file is in the same directory)
 mv "$ENV_TMP" "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 echo -e "${GREEN}✓ .env file created with restricted permissions and safe encoding.${RESET}"
+fi
 
 # ------------------------------------------------------------------------------
 # 9. Start Container Service & Health Verification
@@ -992,7 +1054,11 @@ if [ "$HEALTHY" = true ]; then
     echo -e "  externally reachable plaintext HTTP."
   fi
   echo -e "${YELLOW}IMPORTANT CREDENTIALS (SAVE/BACK UP THESE VALUES NOW):${RESET}"
-  echo -e "  Master Encryption Key: ${BOLD}${MASTER_KEY}${RESET}"
+  if [ -n "$MASTER_KEY" ]; then
+    echo -e "  Master Encryption Key: ${BOLD}${MASTER_KEY}${RESET}"
+  else
+    echo -e "  Master Encryption Key: ${CYAN}(supplied via the existing key-file setting in .env)${RESET}"
+  fi
   echo -e "  Initial Admin Password: ${BOLD}${ADMIN_PASS}${RESET}"
   echo -e "------------------------------------------------------------------------"
   echo -e "  ${CYAN}Next Step:${RESET} Run 'secretvault-mcp setup' on developer machines to"

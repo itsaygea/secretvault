@@ -22,6 +22,81 @@ sv_env_value() {
   printf '%s' "$value"
 }
 
+# Quote a value for a single-quoted .env entry (same escaping the installer
+# has always used); sv_env_apply uses it for rewritten/appended keys only.
+sv_env_quote() {
+  local val="$1" escaped=""
+  escaped="${val//\'/\'\\\'\'}"
+  printf "'%s'" "$escaped"
+}
+
+# Print a file's mode (e.g. 600), GNU or BSD stat.
+sv_file_mode() {
+  stat -c %a -- "$1" 2>/dev/null || stat -f %Lp -- "$1"
+}
+
+# Timestamped 0600 copy of an env file next to it; prints the backup path.
+# Created under umask 077 so it is never world-readable, even briefly.
+sv_env_backup() {
+  local file="$1" backup=""
+  backup="${file}.backup-$(date +%Y%m%dT%H%M%S)"
+  [ -e "$backup" ] && backup="${backup}-$$"
+  (umask 077; cp -- "$file" "$backup") || return 1
+  chmod 600 "$backup" || { rm -f -- "$backup"; return 1; }
+  printf '%s' "$backup"
+}
+
+# Rewrite $2 (a temp file in the same directory as $1) from $1, applying only
+# the KEY=value pairs (raw values) whose value differs from the current one
+# (or that are missing and non-empty). Every other line — comments, unknown
+# keys, unchanged quoting — is copied verbatim; a missing changed key is
+# appended. Callers rename $2 over $1 atomically (same directory), so a
+# failure leaves $1 untouched.
+sv_env_apply() {
+  local file="$1" tmp="$2"
+  shift 2
+  local -a changed_keys=() changed_vals=()
+  local pair="" key="" val="" cur="" present=false line="" lkey="" replaced=false
+  local i=0
+  local -A seen=()
+  for pair in "$@"; do
+    key="${pair%%=*}"
+    val="${pair#*=}"
+    present=false
+    cur=""
+    if cur="$(sv_env_value "$file" "$key")"; then present=true; fi
+    if [ "$present" = true ] && [ "$cur" = "$val" ]; then continue; fi
+    if [ "$present" = false ] && [ -z "$val" ]; then continue; fi
+    changed_keys+=("$key")
+    changed_vals+=("$val")
+  done
+  while IFS= read -r line || [ -n "$line" ]; do
+    lkey=""
+    replaced=false
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)= ]]; then
+      lkey="${BASH_REMATCH[2]}"
+    fi
+    if [ -n "$lkey" ]; then
+      for ((i = 0; i < ${#changed_keys[@]}; i++)); do
+        if [ "${changed_keys[$i]}" = "$lkey" ]; then
+          printf '%s=%s\n' "$lkey" "$(sv_env_quote "${changed_vals[$i]}")" >> "$tmp" || return 1
+          seen["$lkey"]=true
+          replaced=true
+          break
+        fi
+      done
+    fi
+    if [ "$replaced" = false ]; then
+      printf '%s\n' "$line" >> "$tmp" || return 1
+    fi
+  done < "$file"
+  for ((i = 0; i < ${#changed_keys[@]}; i++)); do
+    if [ -z "${seen[${changed_keys[$i]}]:-}" ]; then
+      printf '%s=%s\n' "${changed_keys[$i]}" "$(sv_env_quote "${changed_vals[$i]}")" >> "$tmp" || return 1
+    fi
+  done
+}
+
 # The one bundled-mode detection rule: BOTH bundled credentials are present
 # and non-empty. .env.example ships a blank POSTGRES_PASSWORD= line (and no
 # PGRST_JWT_SECRET), which must not count as bundled.

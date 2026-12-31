@@ -1,6 +1,8 @@
 node_modules/
 dist/
 .env
+.env.backup-*
+.env.tmp.*
 bundled/postgres-init.rendered.sql
 .local/
 *.tsbuildinfo

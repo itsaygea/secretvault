@@ -299,7 +299,9 @@ install_dir_issue() {
   if ! grep -Eq '^[[:space:]]+secretvault-mcp:[[:space:]]*$' "$d/docker-compose.yml"; then
     printf '%s' "is not a SecretVault install"; return 0
   fi
-  if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?SECRETVAULT_(MASTER_KEY|MASTER_KEY_FILE)=' "$d/$env_name"; then
+  # Require a non-empty master key value: a checkout whose .env has only
+  # empty key lines (SECRETVAULT_MASTER_KEY= or ='') is not an install.
+  if ! grep -Eq "^[[:space:]]*(export[[:space:]]+)?SECRETVAULT_(MASTER_KEY|MASTER_KEY_FILE)=([^[:space:]'\"]|'[^']|\"[^\"])" "$d/$env_name"; then
     printf '%s' "is not a SecretVault install"; return 0
   fi
 }
@@ -555,23 +557,14 @@ heal_legacy_bundled_init() {
   local env_pw=""
   env_pw="$(sv_env_value "$ENV_FILE" SV_AUTHENTICATOR_PASSWORD || true)"
   if [ -z "$env_pw" ] || [ "$env_pw" = "__SV_AUTHENTICATOR_PASSWORD__" ]; then
+    # Edit only this key in a same-directory temp file (every other line,
+    # comment, and unknown key preserved), keep the original mode, then
+    # atomically rename over .env.
     local env_tmp=""
-    local line=""
-    local replaced=false
-    env_tmp="$(mktemp "$APP_DIR/.env.heal.XXXXXX")"
-    while IFS= read -r line || [ -n "$line" ]; do
-      case "$line" in
-        SV_AUTHENTICATOR_PASSWORD=*)
-          printf "SV_AUTHENTICATOR_PASSWORD='%s'\n" "$stamped" >> "$env_tmp"
-          replaced=true
-          ;;
-        *) printf '%s\n' "$line" >> "$env_tmp" ;;
-      esac
-    done < "$ENV_FILE"
-    if [ "$replaced" = false ]; then
-      printf "SV_AUTHENTICATOR_PASSWORD='%s'\n" "$stamped" >> "$env_tmp"
-    fi
-    chmod 600 "$env_tmp"
+    env_tmp="$(mktemp "$APP_DIR/.env.tmp.XXXXXX")"
+    sv_env_apply "$ENV_FILE" "$env_tmp" "SV_AUTHENTICATOR_PASSWORD=$stamped" || \
+      { rm -f "$env_tmp"; die "could not update .env in place; original left untouched"; }
+    chmod "$(sv_file_mode "$ENV_FILE")" "$env_tmp"
     mv "$env_tmp" "$ENV_FILE"
   fi
 

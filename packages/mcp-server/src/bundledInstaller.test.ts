@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, writeFileSync, unlinkSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { describe, expect, it } from "@secretvault/testing";
 
@@ -84,12 +85,24 @@ describe("#93 bundled PostgreSQL — backwards compatibility", () => {
     expect(base).not.toMatch(/^  postgres:/);
   });
 
-  it("passes only an explicit allow-list of app settings, never database credentials", () => {
-    expect(base).not.toMatch(/env_file:/);
+  it("loads .env via env_file so PORT, NODE_ENV and future settings reach the app", () => {
+    // No environment allow-list: an allow-list silently dropped PORT,
+    // NODE_ENV, and any setting not enumerated there.
+    expect(base).toMatch(/env_file:\s*\n\s*-\s*\.env/);
+    expect(base).not.toContain("environment:");
     expect(base).not.toMatch(/\bPOSTGRES_PASSWORD\b/);
     expect(base).not.toMatch(/\bSV_AUTHENTICATOR_PASSWORD\b/);
-    expect(base).toMatch(/SECRETVAULT_MASTER_KEY:/);
-    expect(base).toMatch(/SECRETVAULT_DATABASE_URL:/);
+    expect(base).not.toMatch("@postgres:5432");
+  });
+
+  it("blanks superuser, authenticator and direct DB URL values for the app in the bundled overlay only", () => {
+    const appBlock = bundled.split(/^  secretvault-mcp:/m).pop()!;
+    expect(appBlock).toMatch(/SECRETVAULT_DATABASE_URL:\s*""/);
+    expect(appBlock).toMatch(/POSTGRES_USER:\s*""/);
+    expect(appBlock).toMatch(/POSTGRES_PASSWORD:\s*""/);
+    expect(appBlock).toMatch(/SV_AUTHENTICATOR_PASSWORD:\s*""/);
+    // The migrate one-shot still carries the real direct URL.
+    expect(bundled).toMatch(/SECRETVAULT_DATABASE_URL:.*postgresql:\/\/.*@postgres:5432/);
   });
 });
 
@@ -277,6 +290,20 @@ describe("#94 installer — bundled backend selector", () => {
     expect(installer).toMatch(/SV_AUTHENTICATOR_PASSWORD="\$\(sv_authenticator_password/);
   });
 
+  it("reconfigures an existing .env in place (backup, changed keys only, atomic rename)", () => {
+    // Regenerating .env from a key list dropped unknown keys, comments,
+    // TLS CA settings, and PORT. Existing files are edited in place via
+    // the shared helper, and a key-file reference counts as an existing
+    // master key (never generate a SECRETVAULT_MASTER_KEY next to it).
+    expect(installer).toMatch(/ENV_EXISTED=true/);
+    expect(installer).toMatch(/sv_env_apply "\$ENV_FILE" "\$ENV_TMP"/);
+    expect(installer).toMatch(/sv_env_backup "\$ENV_FILE"/);
+    expect(installer).toMatch(/EXISTING_MASTER_KEY_FILE/);
+    expect(installer).toMatch(/MASTER_KEY_FILE/);
+    expect(deployCommon).toMatch(/sv_env_apply\(\)/);
+    expect(deployCommon).toMatch(/sv_env_backup\(\)/);
+  });
+
   it("uses the same image for migrate as for the app and passes the migrations baseline", () => {
     const migrateBlock = bundled.split(/^  migrate:/m).pop()!.split(/^  postgrest:/m).shift()!;
     expect(migrateBlock).toMatch(/image:.*\$\{SECRETVAULT_IMAGE:-secretvault-mcp:latest\}/);
@@ -374,12 +401,79 @@ describe.skipIf(!hasDockerCompose)("#95 bundled installer — docker compose con
     expect(rendered).toMatch(/name:\s*secretvault_frontend/);
   });
 
-  it("does not pass database/bootstrap passwords to the app container", () => {
+  it("blanks database/bootstrap credential values for the app container (bundled)", () => {
     const appBlock = rendered
       .split(/^  secretvault-mcp:\n/m)[1]
       ?.split(/\n  [a-z][a-z0-9-]*:\n/m)[0] ?? "";
     expect(appBlock).toMatch(/SECRETVAULT_MASTER_KEY:/);
-    expect(appBlock).not.toMatch(/\bPOSTGRES_PASSWORD\b/);
-    expect(appBlock).not.toMatch(/\bSV_AUTHENTICATOR_PASSWORD\b/);
+    // env_file still loads .env, so the keys appear — but the bundled
+    // overlay blanks their values for the app service only.
+    expect(appBlock).toMatch(/POSTGRES_PASSWORD:\s*""/);
+    expect(appBlock).toMatch(/POSTGRES_USER:\s*""/);
+    expect(appBlock).toMatch(/SV_AUTHENTICATOR_PASSWORD:\s*""/);
+    expect(appBlock).toMatch(/SECRETVAULT_DATABASE_URL:\s*""/);
+  });
+
+  const stagedEnv = [
+    `SECRETVAULT_MASTER_KEY=${"0".repeat(64)}`,
+    "SECRETVAULT_SUPABASE_URL=http://postgrest-proxy:8000",
+    "SECRETVAULT_SUPABASE_SERVICE_KEY=svc-key",
+    "SECRETVAULT_DATABASE_URL=postgresql://secretvault:pgsecret@postgres:5432/secretvault",
+    "SECRETVAULT_PGRST_JWT_SECRET=jwtsecret",
+    "POSTGRES_DB=secretvault",
+    "POSTGRES_USER=secretvault",
+    "POSTGRES_PASSWORD=pgsecret",
+    "PGRST_JWT_SECRET=jwtsecret",
+    "SV_AUTHENTICATOR_PASSWORD=authsecret",
+    "PORT=3199",
+    "NODE_ENV=staging",
+    "FUTURE_APP_SETTING=keepme",
+    "",
+  ].join("\n");
+
+  function stagedConfig(files: string[]): Record<string, string> {
+    const dir = mkdtempSync(resolve(tmpdir(), "sv-compose-env-"));
+    try {
+      copyFileSync(resolve(repoRoot, "docker-compose.yml"), resolve(dir, "docker-compose.yml"));
+      copyFileSync(resolve(repoRoot, "docker-compose.bundled.yml"), resolve(dir, "docker-compose.bundled.yml"));
+      mkdirSync(resolve(dir, "bundled"));
+      copyFileSync(resolve(repoRoot, "bundled/postgrest-proxy.conf"), resolve(dir, "bundled/postgrest-proxy.conf"));
+      writeFileSync(resolve(dir, "bundled/postgres-init.rendered.sql"), "");
+      writeFileSync(resolve(dir, ".env"), stagedEnv);
+      const env = { ...process.env };
+      delete env.PORT;
+      delete env.NODE_ENV;
+      const out = execFileSync(
+        "docker",
+        ["compose", ...files.flatMap((f) => ["-f", f]), "config", "--format", "json"],
+        { cwd: dir, encoding: "utf8", env },
+      );
+      return JSON.parse(out).services["secretvault-mcp"].environment as Record<string, string>;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  it("bundled: PORT/NODE_ENV/future settings reach the app, DB credentials are blanked", () => {
+    const environment = stagedConfig(["docker-compose.yml", "docker-compose.bundled.yml"]);
+    expect(environment.PORT).toBe("3199");
+    expect(environment.NODE_ENV).toBe("staging");
+    expect(environment.FUTURE_APP_SETTING).toBe("keepme");
+    expect(environment.POSTGRES_PASSWORD).toBe("");
+    expect(environment.POSTGRES_USER).toBe("");
+    expect(environment.SV_AUTHENTICATOR_PASSWORD).toBe("");
+    expect(environment.SECRETVAULT_DATABASE_URL).toBe("");
+    expect(environment.SECRETVAULT_SUPABASE_URL).toBe("http://postgrest-proxy:8000");
+  });
+
+  it("external: the app keeps the full .env, including the direct DB URL", () => {
+    const environment = stagedConfig(["docker-compose.yml"]);
+    expect(environment.PORT).toBe("3199");
+    expect(environment.NODE_ENV).toBe("staging");
+    expect(environment.FUTURE_APP_SETTING).toBe("keepme");
+    expect(environment.SECRETVAULT_DATABASE_URL).toBe(
+      "postgresql://secretvault:pgsecret@postgres:5432/secretvault",
+    );
+    expect(environment.POSTGRES_PASSWORD).toBe("pgsecret");
   });
 });

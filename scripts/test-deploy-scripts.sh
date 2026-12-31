@@ -9,6 +9,9 @@ set -uo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REAL_GIT="$(command -v git)"
 export REAL_GIT
+# Served by the curl stub when a run must fetch the helper (e.g. this
+# checkout has uncommitted changes, so the local-trust path is refused).
+export REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh"
 for c in python3 flock mktemp timeout setsid; do
   command -v "$c" >/dev/null 2>&1 || { echo "missing required command: $c" >&2; exit 2; }
 done
@@ -373,6 +376,24 @@ assert_eq "h7 placeholder yields empty" "$(sv_authenticator_password "$HDIR" "$H
 if sv_render_bundled_init "$HDIR"; then fail "h8 render without password fails"; else pass "h8 render without password fails"; fi
 assert_no_file "h8 nothing rendered" "$HDIR/bundled/postgres-init.rendered.sql"
 
+printf '# top comment\nPORT=3004\nSECRETVAULT_MASTER_KEY=oldkey\nUNKNOWN_X = spaced value\nSECRETVAULT_DATABASE_SSL_CA_FILE=/path/ca.pem\n# trailing comment\n' > "$HDIR/e6.env"
+sv_env_apply "$HDIR/e6.env" "$HDIR/e6.out" "SECRETVAULT_MASTER_KEY=newkey" "PORT=3004" "ADDED_KEY=addedval" "MISSING_EMPTY="
+assert_contains "h9 sv_env_apply replaces changed key" "$HDIR/e6.out" "SECRETVAULT_MASTER_KEY='newkey'"
+assert_contains "h9 unchanged key line verbatim" "$HDIR/e6.out" "PORT=3004"
+assert_contains "h9 unknown spaced line verbatim" "$HDIR/e6.out" "UNKNOWN_X = spaced value"
+assert_contains "h9 TLS CA line verbatim" "$HDIR/e6.out" "SECRETVAULT_DATABASE_SSL_CA_FILE=/path/ca.pem"
+assert_contains "h9 comments verbatim" "$HDIR/e6.out" "# top comment"
+assert_contains "h9 missing changed key appended" "$HDIR/e6.out" "ADDED_KEY='addedval'"
+assert_not_contains "h9 missing empty key not appended" "$HDIR/e6.out" "MISSING_EMPTY"
+printf 'SECRETVAULT_MASTER_KEY=oldkey\n' > "$HDIR/e7.env"
+chmod 644 "$HDIR/e7.env"
+H_BACKUP="$(sv_env_backup "$HDIR/e7.env")"
+assert_file "h10 timestamped backup created" "$H_BACKUP"
+if [ "$(basename "$H_BACKUP")" != "${H_BACKUP##*/}" ]; then fail "h10 backup basename"; fi
+case "$(basename "$H_BACKUP")" in e7.env.backup-*) pass "h10 backup name is timestamped" ;; *) fail "h10 backup name is timestamped (got: $H_BACKUP)" ;; esac
+if [ "$(stat -c %a "$H_BACKUP")" = "600" ]; then pass "h10 backup mode 0600"; else fail "h10 backup mode 0600 (got: $(stat -c %a "$H_BACKUP"))"; fi
+if cmp -s "$HDIR/e7.env" "$H_BACKUP"; then pass "h10 backup content identical"; else fail "h10 backup content identical"; fi
+
 echo "== install: blank POSTGRES_PASSWORD= (.env.example) fast path is external =="
 SB="$WORK/i4"; APP="$SB/app"
 mkdir -p "$APP/bundled"
@@ -732,7 +753,7 @@ assert_contains "i9 master key preserved" "$APP/.env" "SECRETVAULT_MASTER_KEY='a
 assert_contains "i9 supabase url preserved" "$APP/.env" "SECRETVAULT_SUPABASE_URL='https://old.example.com'"
 assert_contains "i9 service key preserved" "$APP/.env" "SECRETVAULT_SUPABASE_SERVICE_KEY='old-service-key'"
 assert_contains "i9 db url preserved" "$APP/.env" "SECRETVAULT_DATABASE_URL='postgresql://olduser:old%40pass@db.old:6543/olddb?sslmode=require'"
-assert_contains "i9 db ssl preserved" "$APP/.env" "SECRETVAULT_DATABASE_SSL=false"
+assert_contains "i9 db ssl preserved (original line untouched)" "$APP/.env" "SECRETVAULT_DATABASE_SSL='false'"
 assert_contains "i9 pgrst secret preserved" "$APP/.env" "SECRETVAULT_PGRST_JWT_SECRET='oldjwtsecret'"
 assert_contains "i9 admin password preserved" "$APP/.env" "SECRETVAULT_UI_PASSWORD='oldadminpass'"
 assert_contains "i9 allowed origins preserved" "$APP/.env" "SECRETVAULT_ALLOWED_ORIGINS='https://old.example.com'"
@@ -787,6 +808,139 @@ ln -s "$APP" "$SB/link-to-app"
 assert_ne "v1 symlink inside backup dir rejected" "$rc" 0
 assert_contains "v1 symlink says outside install" "$SB/out.log" "backup directory must be outside the deployment directory"
 assert_no_file "v1 no symlink backup dir created" "$APP/backups"
+
+echo "== install: bundled reconfigure with key file edits only the changed key =="
+# $1 = sandbox name, $2 = key-file line, $3 = assertion prefix
+run_keyfile_reconf() {
+  SB="$WORK/$1"; APP="$SB/app"
+  mkdir -p "$APP/bundled"
+  cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+  cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+  cp "$REPO_ROOT/bundled/postgres-init.sql" "$APP/bundled/postgres-init.sql"
+  {
+    printf '# operator comment — do not lose me\n'
+    printf '%s\n' "$2"
+    printf "SECRETVAULT_SUPABASE_URL='http://postgrest-proxy:8000'\n"
+    printf "SECRETVAULT_SUPABASE_SERVICE_KEY='svc-old'\n"
+    printf "SECRETVAULT_DATABASE_URL='postgresql://secretvault:oldpgpw@postgres:5432/secretvault'\n"
+    printf "SECRETVAULT_DATABASE_SSL='false'\n"
+    printf "SECRETVAULT_PGRST_JWT_SECRET='oldjwtsecret123'\n"
+    printf "SECRETVAULT_UI_PASSWORD='adminpw1'\n"
+    printf "SECRETVAULT_ALLOWED_ORIGINS='https://old.example.com'\n"
+    printf "SECRETVAULT_EGRESS_ALLOWLIST=''\n"
+    printf "SECRETVAULT_PUBLISH_HOST='127.0.0.1'\n"
+    printf 'PORT=3004\nNODE_ENV=production\nFUTURE_SETTING=keep-me\n'
+    printf 'SECRETVAULT_DATABASE_SSL_CA_FILE=/etc/ssl/ca.pem\n'
+    printf "SECRETVAULT_DATABASE_SSL_CA='-----BEGIN CERTIFICATE-----FAKE-----END CERTIFICATE-----'\n"
+    printf 'SECRETVAULT_DATABASE_SSL_SERVERNAME=pg.internal\n'
+    printf "POSTGRES_DB='secretvault'\nPOSTGRES_USER='secretvault'\n"
+    printf "POSTGRES_PASSWORD='oldpgpw123'\nPGRST_JWT_SECRET='oldjwtsecret123'\nSV_AUTHENTICATOR_PASSWORD='oldauthpw123'\n"
+    printf '# trailing operator note\n'
+  } > "$APP/.env"
+  chmod 640 "$APP/.env"
+  cp "$APP/.env" "$SB/original.env"
+  ( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+      pty_run "$APP" 'y\n\nhttps://new.example.com\n\n\n\n' "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+  assert_eq "$3 exit 0" "$rc" 0
+  assert_contains "$3 only allowed-origins changed" "$APP/.env" "SECRETVAULT_ALLOWED_ORIGINS='https://new.example.com'"
+  assert_contains "$3 key-file line preserved verbatim" "$APP/.env" "$2"
+  assert_not_contains "$3 no plain master key generated/written" "$APP/.env" "SECRETVAULT_MASTER_KEY='"
+  assert_not_contains "$3 no master-key generation prompt" "$SB/out.log" "Automatically generate a random 32-byte key"
+  assert_contains "$3 leading comment preserved" "$APP/.env" "# operator comment — do not lose me"
+  assert_contains "$3 trailing comment preserved" "$APP/.env" "# trailing operator note"
+  assert_contains "$3 PORT preserved" "$APP/.env" "PORT=3004"
+  assert_contains "$3 NODE_ENV preserved" "$APP/.env" "NODE_ENV=production"
+  assert_contains "$3 unknown key preserved" "$APP/.env" "FUTURE_SETTING=keep-me"
+  assert_contains "$3 TLS CA file preserved" "$APP/.env" "SECRETVAULT_DATABASE_SSL_CA_FILE=/etc/ssl/ca.pem"
+  assert_contains "$3 TLS CA preserved" "$APP/.env" "SECRETVAULT_DATABASE_SSL_CA='-----BEGIN CERTIFICATE-----FAKE-----END CERTIFICATE-----'"
+  assert_contains "$3 TLS servername preserved" "$APP/.env" "SECRETVAULT_DATABASE_SSL_SERVERNAME=pg.internal"
+  assert_contains "$3 postgres password preserved" "$APP/.env" "POSTGRES_PASSWORD='oldpgpw123'"
+  assert_contains "$3 authenticator password preserved" "$APP/.env" "SV_AUTHENTICATOR_PASSWORD='oldauthpw123'"
+  assert_contains "$3 admin password preserved" "$APP/.env" "SECRETVAULT_UI_PASSWORD='adminpw1'"
+  if [ "$(stat -c %a "$APP/.env")" = "640" ]; then pass "$3 original mode preserved (640)"; else fail "$3 original mode preserved (640) (got: $(stat -c %a "$APP/.env"))"; fi
+  _bk="$(find "$APP" -maxdepth 1 -name '.env.backup-*' -print -quit)"
+  if [ -n "$_bk" ]; then pass "$3 timestamped backup exists"; else fail "$3 timestamped backup exists"; fi
+  if [ -n "$_bk" ] && [ "$(stat -c %a "$_bk")" = "600" ]; then pass "$3 backup mode 0600"; else fail "$3 backup mode 0600"; fi
+  if [ -n "$_bk" ] && cmp -s "$SB/original.env" "$_bk"; then pass "$3 backup is the pre-edit original"; else fail "$3 backup is the pre-edit original"; fi
+  if find "$APP" -maxdepth 1 -name '.env.tmp.*' -print -quit | grep -q .; then fail "$3 no temp file left behind"; else pass "$3 no temp file left behind"; fi
+}
+run_keyfile_reconf r1 "SECRETVAULT_MASTER_KEY_FILE=/run/secrets/master_key" "r1"
+run_keyfile_reconf r1b "MASTER_KEY_FILE=/run/secrets/master_key" "r1b"
+
+echo "== install: external reconfigure preserves unknown keys, comments, TLS, PORT =="
+SB="$WORK/r2"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cat > "$APP/.env" <<'ENV'
+# my own header comment
+SECRETVAULT_MASTER_KEY='abc123'
+SECRETVAULT_SUPABASE_URL='https://old.example.com'
+SECRETVAULT_SUPABASE_SERVICE_KEY='old-service-key'
+SECRETVAULT_DATABASE_URL='postgresql://olduser:old%40pass@db.old:6543/olddb?sslmode=require'
+SECRETVAULT_DATABASE_SSL='false'
+SECRETVAULT_DATABASE_SSL_CA_FILE=/etc/ssl/ca.pem
+SECRETVAULT_DATABASE_SSL_SERVERNAME=pg.internal
+SECRETVAULT_PGRST_JWT_SECRET='oldjwtsecret'
+SECRETVAULT_UI_PASSWORD='oldadminpass'
+SECRETVAULT_ALLOWED_ORIGINS='https://old.example.com'
+SECRETVAULT_EGRESS_ALLOWLIST='https://api.old.example.com'
+SECRETVAULT_PUBLISH_HOST='127.0.0.1'
+PORT=3004
+NODE_ENV=production
+FUTURE_SETTING=keep-me
+# my own footer comment
+ENV
+chmod 600 "$APP/.env"
+cp "$APP/.env" "$SB/original.env"
+R2_ANS=$'y\n'
+for _r2 in 01 02 03 04 05 06 07 08 09 10 11; do R2_ANS+=$'\n'; done
+R2_ANS+=$'https://new-ext.example.com\n\n\n\n'
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" "$R2_ANS" "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_eq "r2 exit 0" "$rc" 0
+assert_contains "r2 only allowed-origins changed" "$APP/.env" "SECRETVAULT_ALLOWED_ORIGINS='https://new-ext.example.com'"
+assert_contains "r2 header comment preserved" "$APP/.env" "# my own header comment"
+assert_contains "r2 footer comment preserved" "$APP/.env" "# my own footer comment"
+assert_contains "r2 PORT preserved" "$APP/.env" "PORT=3004"
+assert_contains "r2 NODE_ENV preserved" "$APP/.env" "NODE_ENV=production"
+assert_contains "r2 unknown key preserved" "$APP/.env" "FUTURE_SETTING=keep-me"
+assert_contains "r2 TLS CA file preserved" "$APP/.env" "SECRETVAULT_DATABASE_SSL_CA_FILE=/etc/ssl/ca.pem"
+assert_contains "r2 TLS servername preserved" "$APP/.env" "SECRETVAULT_DATABASE_SSL_SERVERNAME=pg.internal"
+assert_contains "r2 db url line untouched verbatim" "$APP/.env" "SECRETVAULT_DATABASE_URL='postgresql://olduser:old%40pass@db.old:6543/olddb?sslmode=require'"
+assert_contains "r2 master key preserved" "$APP/.env" "SECRETVAULT_MASTER_KEY='abc123'"
+_bk="$(find "$APP" -maxdepth 1 -name '.env.backup-*' -print -quit)"
+if [ -n "$_bk" ] && cmp -s "$SB/original.env" "$_bk"; then pass "r2 timestamped backup is the pre-edit original"; else fail "r2 timestamped backup is the pre-edit original"; fi
+assert_contains "env backups are gitignored" "$REPO_ROOT/.gitignore" ".env.backup-*"
+
+echo "== install: Ctrl-C during reconfigure prompts leaves original untouched =="
+SB="$WORK/r3"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+printf "SECRETVAULT_MASTER_KEY='abc123'\nPOSTGRES_PASSWORD='pgpw'\nPGRST_JWT_SECRET='jwt'\nPORT=3004\n# keep me\n" > "$APP/.env"
+chmod 600 "$APP/.env"
+cp "$APP/.env" "$SB/original.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    PTYRUN_WAIT_FOR="update configuration" \
+    pty_run "$APP" "\x03" "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_ne "r3 ctrl-C non-zero" "$rc" 0
+if cmp -s "$SB/original.env" "$APP/.env"; then pass "r3 original .env untouched after Ctrl-C"; else fail "r3 original .env untouched after Ctrl-C"; diff "$SB/original.env" "$APP/.env" || true; fi
+if find "$APP" -maxdepth 1 -name '.env.tmp.*' -print -quit | grep -q .; then fail "r3 no temp file left behind"; else pass "r3 no temp file left behind"; fi
+
+echo "== interactive: checkout whose .env has only empty key lines is not offered =="
+make_upgrade_sandbox r4
+cat > "$APP/.env" <<'ENV'
+SECRETVAULT_MASTER_KEY=
+SECRETVAULT_MASTER_KEY_FILE=''
+POSTGRES_PASSWORD=testpgpw
+PGRST_JWT_SECRET=testjwt
+ENV
+chmod 600 "$APP/.env"
+pty_piped_plain "$APP" "q\n" "$SB/out.log"; rc=$?
+assert_ne "r4 empty-key checkout cancels non-zero" "$rc" 0
+assert_contains "r4 empty-key checkout not detected" "$SB/out.log" "No existing SecretVault install was detected"
+assert_not_contains "r4 empty-key checkout not offered" "$SB/out.log" "Existing SecretVault install(s) found"
 
 echo ""
 echo "passed: $PASS_N  failed: $FAIL_N"

@@ -145,11 +145,17 @@ services:
       # SV-AUD-013: the runtime app reaches the database ONLY through PostgREST
       # (SECRETVAULT_SUPABASE_URL). The direct DATABASE_URL lives only on the
       # migrate one-shot. The base file loads .env via env_file, which DOES
-      # contain SECRETVAULT_DATABASE_URL (the installer writes it), so blank
-      # it here — `environment:` wins over `env_file:` — and keep the app off
-      # the backend network. A compromised app container then has no usable
-      # direct database credential and cannot bypass PostgREST/RLS.
+      # contain SECRETVAULT_DATABASE_URL plus the postgres superuser and
+      # authenticator passwords (the installer writes all of them), so blank
+      # those values here — `environment:` wins over `env_file:` — and keep
+      # the app off the backend network. A compromised app container then has
+      # no usable direct database credential and cannot bypass PostgREST/RLS.
+      # Bundled only: external installs keep the full .env (their entrypoint
+      # runs migrations with SECRETVAULT_DATABASE_URL).
       SECRETVAULT_DATABASE_URL: ""
+      POSTGRES_USER: ""
+      POSTGRES_PASSWORD: ""
+      SV_AUTHENTICATOR_PASSWORD: ""
       SECRETVAULT_SUPABASE_URL: http://postgrest-proxy:8000
       SECRETVAULT_SUPABASE_SERVICE_KEY: ${SECRETVAULT_SUPABASE_SERVICE_KEY:?SECRETVAULT_SUPABASE_SERVICE_KEY must be set (see .env / install-server.sh)}
       # Raw JWT secret so the app can mint short-lived per-request tenant tokens.
