@@ -406,7 +406,11 @@ case "$BACKEND_OPTION" in
       INIT_SQL="$(cat bundled/postgres-init.sql)"
       INIT_SQL="${INIT_SQL//__SV_AUTHENTICATOR_PASSWORD__/$SV_AUTHENTICATOR_PASSWORD}"
       printf '%s' "$INIT_SQL" > bundled/postgres-init.rendered.sql
-      chmod 600 bundled/postgres-init.rendered.sql
+      # Readable by the postgres container user (bind mount): 0600 here made
+      # first boot fail with "Permission denied" reading the init SQL. The
+      # file holds only the network-internal authenticator password; the
+      # postgres port is never published on the host.
+      chmod 644 bundled/postgres-init.rendered.sql
     fi
     ;;
   2)

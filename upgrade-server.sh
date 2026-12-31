@@ -297,7 +297,9 @@ render_bundled_init_sql() {
   content="$(cat "$APP_DIR/bundled/postgres-init.sql")"
   content="${content//__SV_AUTHENTICATOR_PASSWORD__/$pw}"
   printf '%s' "$content" > "$APP_DIR/bundled/postgres-init.rendered.sql"
-  chmod 600 "$APP_DIR/bundled/postgres-init.rendered.sql"
+  # 0644: the postgres container user must read the bind mount on first boot
+  # (0600 fails init with "Permission denied").
+  chmod 644 "$APP_DIR/bundled/postgres-init.rendered.sql"
 }
 
 heal_legacy_bundled_init() {
