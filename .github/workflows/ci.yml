@@ -134,6 +134,9 @@ jobs:
       - name: Check published OpenAPI contract
         run: curl --fail --silent http://localhost:3004/docs/openapi.json | node -e 'let body=""; process.stdin.on("data", chunk => body += chunk); process.stdin.on("end", () => { const doc = JSON.parse(body); if (doc.openapi !== "3.1.0") process.exit(1); });'
 
+      - name: Smoke test login, authenticated access, and rate limiting
+        run: node ci/rate-limit-smoke.mjs http://localhost:3004 admin ci-password
+
       # SV-029: prove the real PostgREST grant/RLS matrix (service_role in,
       # anon out, secretvault exposed, auth not) against a live API.
       - name: Wait for PostgREST

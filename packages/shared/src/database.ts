@@ -477,7 +477,7 @@ export interface Database {
         Returns: {
           current_count: number;
           cooldown_until: number;
-        };
+        }[];
       };
       rate_limit_reap: {
         Args: { p_before_window_start: number };

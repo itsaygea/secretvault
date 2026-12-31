@@ -135,7 +135,7 @@ describe("#94 bundled PostgREST sidecar — full stack", () => {
       resolve(repoRoot, "bundled", "postgres-init.sql"),
       "utf8",
     );
-    expect(init).toMatch(/CREATE ROLE service_role NOLOGIN/);
+    expect(init).toMatch(/CREATE ROLE service_role NOLOGIN BYPASSRLS/);
     expect(init).toMatch(/CREATE ROLE anon NOLOGIN/);
     expect(init).toMatch(/CREATE ROLE authenticator LOGIN/);
     expect(init).toMatch(/auth\.role\(\)/);

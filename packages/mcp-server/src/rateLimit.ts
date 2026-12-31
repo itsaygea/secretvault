@@ -271,17 +271,18 @@ export class SupabaseRateLimitStore implements RateLimitStore {
       p_bucket_key: bucketKey,
       p_window_start: windowStart,
     });
-    // Fail-closed: if the shared store is unreachable, deny the attempt rather
-    // than letting an outage silently disable rate limiting. The denial still
-    // returns a Retry-After, and audit captures the store error.
-    if (error || !data) {
-      throw new Error(`rate_limit_charge failed: ${error?.message ?? "no data"}`);
+    // Fail-closed: if the shared store is unreachable or returns a malformed row,
+    // deny the attempt rather than letting the outage default the count to 1.
+    const row = Array.isArray(data) ? data[0] : undefined;
+    const rawCount: unknown = row?.current_count;
+    const rawCooldown: unknown = row?.cooldown_until;
+    const validNumeric = (v: unknown) =>
+      (typeof v === "number" || (typeof v === "string" && v.trim() !== "")) &&
+      Number.isFinite(Number(v));
+    if (error || !row || !validNumeric(rawCount) || !validNumeric(rawCooldown)) {
+      throw new Error(`rate_limit_charge failed: ${error?.message ?? "malformed row"}`);
     }
-    const row = data as { current_count?: number; cooldown_until?: number };
-    return {
-      count: Number(row.current_count ?? 1),
-      cooldownUntil: Number(row.cooldown_until ?? 0),
-    };
+    return { count: Number(rawCount), cooldownUntil: Number(rawCooldown) };
   }
 
   async setCooldown(bucketKey: string, cooldownUntil: number): Promise<void> {

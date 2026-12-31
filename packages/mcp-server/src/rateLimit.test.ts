@@ -2,6 +2,7 @@ import { describe, it, expect } from "@secretvault/testing";
 import {
   RateLimiter,
   MemoryRateLimitStore,
+  SupabaseRateLimitStore,
   parseTrustedProxies,
   resolveClientIp,
   isTrustedProxy,
@@ -169,5 +170,50 @@ describe("rate limiter — store failure is fail-closed", () => {
     expect(res.allowed).toBe(false);
     expect(res.storeError).toBe(true);
     expect(res.retryAfterSeconds).toBeGreaterThan(0);
+  });
+});
+
+describe("SupabaseRateLimitStore — RPC result parsing", () => {
+  const fakeClient = (rpc: () => Promise<{ data: unknown; error: { message: string } | null }>) =>
+    ({ rpc }) as any;
+
+  it("reads the array-shaped row returned by rate_limit_charge and enforces the limit", async () => {
+    let count = 0;
+    const supabase = fakeClient(async () => ({
+      data: [{ current_count: ++count, cooldown_until: 0 }],
+      error: null,
+    }));
+    const store = new SupabaseRateLimitStore(supabase);
+    await expect(store.charge("k", 1)).resolves.toEqual({ count: 1, cooldownUntil: 0 });
+
+    const limiter = new RateLimiter(new SupabaseRateLimitStore(supabase), fakeClock());
+    const parts = { scope: "login" as const, ip: "1.2.3.4" };
+    const opts = { ...OPTS, maxRequests: 3 };
+    // Two more charges reach the cap (2, 3); the next charge (4) is denied.
+    expect((await limiter.check(parts, opts)).allowed).toBe(true);
+    expect((await limiter.check(parts, opts)).allowed).toBe(true);
+    expect((await limiter.check(parts, opts)).allowed).toBe(false);
+  });
+
+  it("throws on a missing or malformed row instead of defaulting the count", async () => {
+    const malformed = [
+      null,
+      [],
+      {},
+      [{ current_count: 1 }],
+      [{ current_count: "not-a-number", cooldown_until: 0 }],
+      [{ current_count: null, cooldown_until: 0 }],
+      [{ current_count: "", cooldown_until: 0 }],
+      [{ current_count: 1, cooldown_until: undefined }],
+    ];
+    for (const data of malformed) {
+      const store = new SupabaseRateLimitStore(fakeClient(async () => ({ data, error: null })));
+      await expect(store.charge("k", 1), JSON.stringify(data)).rejects.toThrow(/rate_limit_charge failed/);
+    }
+    const errored = new SupabaseRateLimitStore(fakeClient(async () => ({
+      data: [{ current_count: 1, cooldown_until: 0 }],
+      error: { message: "denied" },
+    })));
+    await expect(errored.charge("k", 1)).rejects.toThrow(/rate_limit_charge failed/);
   });
 });

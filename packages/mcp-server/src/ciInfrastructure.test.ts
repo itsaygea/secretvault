@@ -102,6 +102,23 @@ describe("SV-029 CI PostgREST stack", () => {
     expect(env.SECRETVAULT_SUPABASE_URL).not.toMatch(/supabase-mock/);
   });
 
+  it("ci/secretvault.env tenant JWT secret matches the CI PostgREST JWT secret", () => {
+    const env = readCiEnv();
+    const compose = readFileSync(join(repoRoot, "ci", "docker-compose.ci.yml"), "utf8");
+    const match = compose.match(/PGRST_JWT_SECRET:\s*"([^"]+)"/);
+    expect(match?.[1]).toBeDefined();
+    expect(env.SECRETVAULT_PGRST_JWT_SECRET).toBe(match![1]);
+  });
+
+  it("the CI smoke test exercises login, authenticated access, and 429 enforcement", () => {
+    const workflow = readFileSync(join(repoRoot, ".github", "workflows", "ci.yml"), "utf8");
+    expect(workflow).toMatch(/node ci\/rate-limit-smoke\.mjs/);
+    const script = readFileSync(join(repoRoot, "ci", "rate-limit-smoke.mjs"), "utf8");
+    expect(script).toMatch(/\/api\/auth\/login/);
+    expect(script).toMatch(/\/api\/me/);
+    expect(script).toMatch(/429/);
+  });
+
   it("the mock Supabase server has been removed", () => {
     expect(existsSync(join(repoRoot, "ci", "mock-supabase.mjs"))).toBe(false);
   });
@@ -119,6 +136,7 @@ describe("SV-029 CI PostgREST stack", () => {
     const init = readFileSync(join(repoRoot, "ci", "postgres-init.sql"), "utf8");
     expect(init).toMatch(/CREATE ROLE authenticator LOGIN/);
     expect(init).toMatch(/CREATE ROLE anon NOLOGIN/);
+    expect(init).toMatch(/CREATE ROLE service_role NOLOGIN BYPASSRLS/);
     expect(init).toMatch(/IN ROLE sv_runtime, service_role, anon/);
   });
 });

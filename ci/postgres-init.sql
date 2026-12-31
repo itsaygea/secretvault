@@ -9,13 +9,14 @@
 --   sv_runtime     - NOLOGIN/NOBYPASSRLS; the role authenticated app traffic
 --                    switches into. Tenant RLS policies (migration 022) bind to
 --                    the per-request tenant_user_id claim.
---   service_role   - NOLOGIN; retained for global/pre-auth paths and admin user
---                    management on non-tenant tables.
+--   service_role   - NOLOGIN BYPASSRLS (mirrors Supabase Cloud); retained for
+--                    global/pre-auth paths and admin user management on
+--                    non-tenant tables. Tenant-table DML is revoked by migrations.
 --   anon           - NOLOGIN; the untrusted role. Must NOT be able to read or
 --                    write secretvault data.
 
 CREATE ROLE sv_runtime NOLOGIN NOBYPASSRLS;
-CREATE ROLE service_role NOLOGIN;
+CREATE ROLE service_role NOLOGIN BYPASSRLS;
 CREATE ROLE anon NOLOGIN;
 CREATE ROLE authenticator LOGIN PASSWORD 'ci-authenticator' IN ROLE sv_runtime, service_role, anon;
 
