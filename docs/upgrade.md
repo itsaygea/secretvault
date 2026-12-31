@@ -13,8 +13,10 @@ doing any backup or checkout work and fails immediately if they are missing.
 Bundled Compose installations dump from inside the postgres container and do
 not need the host tools.
 
-1. Schedule a short maintenance window. The container runs database migrations
-   before it accepts traffic.
+1. Schedule a short maintenance window. Database migrations run before the
+   app accepts traffic: at container startup for external/dist deployments,
+   and via the one-shot `migrate` service (run explicitly by the updater)
+   for bundled deployments.
 2. Back up both the database and the original `SECRETVAULT_MASTER_KEY`.
    Losing the master key makes encrypted secrets unrecoverable.
 
@@ -66,7 +68,9 @@ SECRETVAULT_DIGEST=sha256:<digest-from-the-release>
 For a normal source-checkout deployment, use the checked-in updater. It resolves
 `main` to an immutable 40-character commit, refuses tracked local edits, backs
 up `.env`, the project tree, PostgreSQL schema data, and database globals, then
-rebuilds the currently active Compose topology and verifies readiness:
+rebuilds the currently active Compose topology and verifies readiness. For
+bundled deployments it runs the one-shot `migrate` service explicitly before
+starting the app, rather than relying on Compose to re-run a completed one-shot:
 
 ```bash
 cd /opt/secretvault
@@ -128,13 +132,29 @@ This external command is also the correct command for Supabase Cloud and
 shared/HA PostgreSQL deployments. Do not use the bundled overlay unless this
 installation owns the PostgreSQL container and its Compose volume.
 
-The entrypoint runs the pending migrations before starting the server. Do not
-run `docker compose down -v`; the `-v` option can delete the bundled database
-volume.
+Who runs the migrations depends on the topology. External, Supabase, and
+registry-image (dist) deployments use the image entrypoint, which runs the
+pending migrations before starting the server. Bundled deployments bypass
+that entrypoint in the app container: the one-shot `migrate` service (same
+image as the app) runs them, and PostgREST and the app gate on it via
+`depends_on`. The automated updater runs that one-shot explicitly for
+bundled upgrades, because Compose does not guarantee a completed one-shot
+re-runs on `up`. For a manual bundled upgrade, do the same after rebuilding:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.bundled.yml build
+docker compose -f docker-compose.yml -f docker-compose.bundled.yml run --rm migrate
+docker compose -f docker-compose.yml -f docker-compose.bundled.yml up -d
+```
+
+Do not run `docker compose down -v`; the `-v` option can delete the bundled
+database volume.
 
 After applying migrations the migration runner sends
 `NOTIFY pgrst, 'reload schema'`, which tells PostgREST (self-hosted and
-Supabase alike) to drop its cached schema. Without that reload, a newly added
+Supabase alike) to drop its cached schema. In bundled mode the explicit
+`migrate` run sends the same notification, so an already-running PostgREST
+picks up new tables/RPCs without a restart. Without that reload, a newly added
 RPC or table returns 404 until PostgREST restarts. If you still see a 404 for
 a just-migrated RPC on an external deployment, reload manually with
 `SELECT pg_notify('pgrst', 'reload schema');` against the database, restart
@@ -159,7 +179,9 @@ docker compose -f docker-compose.yml -f docker-compose.dist.yml up -d
 ```
 
 The image contains the migration files and runs them through the same startup
-entrypoint. Keep the existing `.env` beside the Compose files.
+entrypoint (or, with the bundled overlay, through the one-shot `migrate`
+service using this same pinned image). Keep the existing `.env` beside the
+Compose files.
 
 ## Migration history and older installations
 
@@ -197,7 +219,9 @@ installation known to contain migrations 001 through 023:
 SECRETVAULT_MIGRATIONS_BASELINE=023_restore_service_role_grants
 ```
 
-Remove the baseline setting after the first successful startup. Do not use
+Remove the baseline setting after the first successful migration run (app
+startup for external/dist deployments; the bundled overlay passes the `.env`
+value through to the `migrate` one-shot). Do not use
 `023_restore_service_role_grants` unless migrations 001–023 are already present
 in the database; otherwise use the actual last applied migration. When unsure,
 stop before starting the new container and verify the schema from a database
@@ -209,11 +233,13 @@ Check that migrations completed and the readiness endpoint is healthy:
 
 ```bash
 docker logs secretvault-mcp --tail 100
+# Bundled mode: migrations run in the one-shot service, not the app container
+docker compose -f docker-compose.yml -f docker-compose.bundled.yml logs migrate --tail 100
 curl -fsS http://127.0.0.1:3004/health/ready
 ```
 
 The logs should show the pending migrations being applied and the schema being
-up to date. Confirm that the Web UI loads, an existing user can sign in, and a
+up to date (in bundled mode, in the `migrate` service logs). Confirm that the Web UI loads, an existing user can sign in, and a
 known secret remains available. For a proxy client, issue a token through
 `POST /v1/client/token` or use the current `@secretvault/client`; it will
 exchange the linking key for short-lived proxy access tokens automatically.

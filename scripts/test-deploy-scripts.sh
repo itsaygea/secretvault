@@ -103,7 +103,15 @@ while True:
     sys.stdout.buffer.write(data)
 sys.exit(os.waitstatus_to_exitcode(status))
 EOF
-chmod +x "$STUB_BIN/docker" "$STUB_BIN/curl" "$STUB_BIN/git"
+cat > "$STUB_BIN/pg_dump" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+cat > "$STUB_BIN/pg_dumpall" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+chmod +x "$STUB_BIN/docker" "$STUB_BIN/curl" "$STUB_BIN/git" "$STUB_BIN/pg_dump" "$STUB_BIN/pg_dumpall"
 
 pty_run() { # cwd answer logfile cmd...
   local cwd="$1" answer="$2" log="$3"
@@ -158,6 +166,7 @@ assert_contains "s1 rendered carries password" "$APP/bundled/postgres-init.rende
 assert_not_contains "s1 rendered has no placeholder" "$APP/bundled/postgres-init.rendered.sql" "__SV_AUTHENTICATOR_PASSWORD__"
 assert_not_contains "s1 no spurious warning" "$SB/out.log" "no SV_AUTHENTICATOR_PASSWORD found"
 if "$REAL_GIT" -C "$APP" diff --quiet; then pass "s1 working tree clean for tracked files"; else fail "s1 working tree clean for tracked files"; fi
+assert_contains "s1 bundled deploy runs migrate explicitly" "$SB/docker.log" "run --rm migrate"
 
 echo "== upgrade: extra local change beyond stamp stops =="
 make_upgrade_sandbox s2; stamp_template
@@ -276,6 +285,88 @@ printf "SECRETVAULT_MASTER_KEY='abc123'\nSECRETVAULT_DATABASE_URL='postgresql://
 assert_eq "i3 exit 0" "$rc" 0
 assert_no_file "i3 no rendered file" "$APP/bundled/postgres-init.rendered.sql"
 assert_not_contains "i3 compose up without bundled overlay" "$SB/docker.log" "docker-compose.bundled.yml"
+
+echo "== helper: .env reading, bundled rule, legacy password, render =="
+. "$REPO_ROOT/scripts/deploy-common.sh"
+HDIR="$WORK/helper"; mkdir -p "$HDIR/bundled"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$HDIR/bundled/postgres-init.sql"
+printf 'POSTGRES_PASSWORD=\nPGRST_JWT_SECRET=\n' > "$HDIR/e1.env"
+if sv_env_is_bundled "$HDIR/e1.env"; then fail "h1 blank credentials not bundled"; else pass "h1 blank credentials not bundled"; fi
+printf "POSTGRES_PASSWORD=''\nPGRST_JWT_SECRET='jwtsecret'\n" > "$HDIR/e2.env"
+if sv_env_is_bundled "$HDIR/e2.env"; then fail "h2 quoted-empty password not bundled"; else pass "h2 quoted-empty password not bundled"; fi
+printf 'POSTGRES_PASSWORD="pgpw"\nPGRST_JWT_SECRET=jwtsecret\nPOSTGRES_PASSWORD=lastwins\n' > "$HDIR/e3.env"
+if sv_env_is_bundled "$HDIR/e3.env"; then pass "h3 filled credentials are bundled"; else fail "h3 filled credentials are bundled"; fi
+assert_eq "h3 last value wins, quotes stripped" "$(sv_env_value "$HDIR/e3.env" POSTGRES_PASSWORD)" "lastwins"
+if sv_env_value "$HDIR/e3.env" MISSING_KEY >/dev/null 2>&1; then fail "h4 missing key returns non-zero"; else pass "h4 missing key returns non-zero"; fi
+printf "SV_AUTHENTICATOR_PASSWORD='envpw999'\n" > "$HDIR/e4.env"
+sed -i "s/__SV_AUTHENTICATOR_PASSWORD__/$STAMPED_PW/" "$HDIR/bundled/postgres-init.sql"
+assert_eq "h5 .env password wins over stamped" "$(sv_authenticator_password "$HDIR" "$HDIR/e4.env")" "envpw999"
+printf '# none\n' > "$HDIR/e5.env"
+assert_eq "h6 stamped template fallback" "$(sv_authenticator_password "$HDIR" "$HDIR/e5.env")" "$STAMPED_PW"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$HDIR/bundled/postgres-init.sql"
+assert_eq "h7 placeholder yields empty" "$(sv_authenticator_password "$HDIR" "$HDIR/e5.env")" ""
+if sv_render_bundled_init "$HDIR"; then fail "h8 render without password fails"; else pass "h8 render without password fails"; fi
+assert_no_file "h8 nothing rendered" "$HDIR/bundled/postgres-init.rendered.sql"
+
+echo "== install: blank POSTGRES_PASSWORD= (.env.example) fast path is external =="
+SB="$WORK/i4"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$APP/bundled/postgres-init.sql"
+printf "SECRETVAULT_MASTER_KEY='abc123'\nSECRETVAULT_DATABASE_URL='postgresql://u:p@db:5432/x'\nPOSTGRES_PASSWORD=\n" > "$APP/.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" "n\n" "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_eq "i4 exit 0 (does not abort as bundled)" "$rc" 0
+assert_no_file "i4 no rendered file" "$APP/bundled/postgres-init.rendered.sql"
+assert_not_contains "i4 compose up without bundled overlay" "$SB/docker.log" "docker-compose.bundled.yml"
+
+echo "== install: quoted-empty POSTGRES_PASSWORD='' fast path is external =="
+SB="$WORK/i5"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$APP/bundled/postgres-init.sql"
+printf "SECRETVAULT_MASTER_KEY='abc123'\nSECRETVAULT_DATABASE_URL='postgresql://u:p@db:5432/x'\nPOSTGRES_PASSWORD=''\nPGRST_JWT_SECRET='jwtsecret'\n" > "$APP/.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" "n\n" "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_eq "i5 exit 0" "$rc" 0
+assert_no_file "i5 no rendered file" "$APP/bundled/postgres-init.rendered.sql"
+assert_not_contains "i5 compose up without bundled overlay" "$SB/docker.log" "docker-compose.bundled.yml"
+
+echo "== install: reconfigure (answer yes) preserves existing bundled secrets =="
+SB="$WORK/i6"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$APP/bundled/postgres-init.sql"
+printf "SECRETVAULT_MASTER_KEY='abc123'\nSECRETVAULT_UI_PASSWORD='adminpw1'\nPOSTGRES_PASSWORD='oldpgpw123'\nPGRST_JWT_SECRET='oldjwtsecret123'\nSV_AUTHENTICATOR_PASSWORD='oldauthpw123'\nSECRETVAULT_SUPABASE_SERVICE_KEY='stale'\nSECRETVAULT_DATABASE_URL='postgresql://secretvault:oldpgpw123@postgres:5432/secretvault'\n" > "$APP/.env"
+chmod 600 "$APP/.env"
+b64url_t() { openssl base64 -A 2>/dev/null | tr '/+' '_-' | tr -d '='; }
+_th=$(printf '{"alg":"HS256","typ":"JWT"}' | b64url_t)
+_tp=$(printf '{"role":"service_role","iss":"secretvault-bundled","iat":1735689600,"exp":4070908800,"ref":"bundled"}' | b64url_t)
+EXPECTED_SVCKEY="$_th.$_tp.$(printf '%s' "$_th.$_tp" | openssl dgst -sha256 -mac HMAC -macopt "key:oldjwtsecret123" -binary 2>/dev/null | b64url_t)"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" 'y\n1\n\n\n\n\n' "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_eq "i6 exit 0" "$rc" 0
+assert_contains "i6 postgres password preserved" "$APP/.env" "POSTGRES_PASSWORD='oldpgpw123'"
+assert_contains "i6 JWT secret preserved" "$APP/.env" "PGRST_JWT_SECRET='oldjwtsecret123'"
+assert_contains "i6 authenticator password preserved" "$APP/.env" "SV_AUTHENTICATOR_PASSWORD='oldauthpw123'"
+assert_contains "i6 app JWT secret equals preserved PGRST secret" "$APP/.env" "SECRETVAULT_PGRST_JWT_SECRET='oldjwtsecret123'"
+assert_contains "i6 service key re-minted from preserved secret" "$APP/.env" "SECRETVAULT_SUPABASE_SERVICE_KEY='$EXPECTED_SVCKEY'"
+assert_not_contains "i6 stale service key replaced" "$APP/.env" "'stale'"
+assert_contains "i6 rendered carries preserved authenticator" "$APP/bundled/postgres-init.rendered.sql" "oldauthpw123"
+
+echo "== upgrade: blank POSTGRES_PASSWORD= auto-detects external (dry run) =="
+make_upgrade_sandbox s10
+printf "SECRETVAULT_MASTER_KEY='abc123'\nPOSTGRES_PASSWORD=\nPGRST_JWT_SECRET=\nSECRETVAULT_DATABASE_URL='postgresql://u:p@db:5432/x'\n" > "$APP/.env"
+( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="" \
+    DOCKER_STUB_LOG="$SB/docker.log" \
+    timeout 60 bash "$REPO_ROOT/upgrade-server.sh" --dir "$APP" --backup-dir "$BKP" --ref "$HEAD_SHA" --dry-run \
+    > "$SB/out.log" 2>&1 ); rc=$?
+assert_eq "s10 exit 0" "$rc" 0
+assert_contains "s10 external detected" "$SB/out.log" "external PostgreSQL"
+assert_no_file "s10 no rendered file" "$APP/bundled/postgres-init.rendered.sql"
 
 echo ""
 echo "passed: $PASS_N  failed: $FAIL_N"

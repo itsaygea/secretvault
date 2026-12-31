@@ -43,6 +43,9 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Run deploy-script tests
+        run: bash scripts/test-deploy-scripts.sh
+
       - name: Lint GitHub Actions workflows (immutable action pins)
         run: node scripts/check-workflow-pins.mjs
 

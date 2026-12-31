@@ -19,6 +19,37 @@
 
 set -euo pipefail
 
+# Locate this script for helper lookup. Empty when piped (curl | bash), where
+# BASH_SOURCE does not name a real file.
+SV_SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+case "$SV_SCRIPT_PATH" in
+  /*) ;;
+  */*)
+    _sv_dir="$(cd -- "$(dirname -- "$SV_SCRIPT_PATH")" 2>/dev/null && pwd)" || _sv_dir=""
+    if [ -n "${_sv_dir:-}" ]; then SV_SCRIPT_PATH="$_sv_dir/$(basename -- "$SV_SCRIPT_PATH")"; else SV_SCRIPT_PATH=""; fi
+    ;;
+  *) SV_SCRIPT_PATH="" ;;
+esac
+unset _sv_dir
+
+# Load scripts/deploy-common.sh, shared with upgrade-server.sh. Lookup order:
+# next to this script, then the checkout dir ($1), then a GitHub fetch at ref
+# ($2, default main) for curl|bash runs against a checkout predating the helper.
+load_deploy_common() {
+  local checkout_dir="${1:-$PWD}" ref="${2:-main}" dir="" tmp=""
+  if [ -n "$SV_SCRIPT_PATH" ]; then
+    dir="$(dirname -- "$SV_SCRIPT_PATH")"
+    if [ -f "$dir/scripts/deploy-common.sh" ]; then . "$dir/scripts/deploy-common.sh"; return 0; fi
+  fi
+  if [ -f "$checkout_dir/scripts/deploy-common.sh" ]; then . "$checkout_dir/scripts/deploy-common.sh"; return 0; fi
+  case "$ref" in *[!A-Za-z0-9._/-]*|*..*|/*|-*) ref="main" ;; esac
+  command -v curl >/dev/null 2>&1 || return 1
+  tmp="$(mktemp)" || return 1
+  curl -fsSL "https://raw.githubusercontent.com/itsaygea/secretvault/${ref}/scripts/deploy-common.sh" -o "$tmp" || { rm -f "$tmp"; return 1; }
+  . "$tmp"
+  rm -f "$tmp"
+}
+
 main() {
   # Attach stdin to TTY if available (required for curl | bash execution)
   if [ -t 0 ]; then
@@ -177,21 +208,6 @@ mint_service_role_jwt() {
   printf '%s.%s' "$signing_input" "$sig"
 }
 
-# Render bundled/postgres-init.rendered.sql (untracked; the postgres
-# container bind-mounts it on first boot) from the tracked template plus
-# the given per-install authenticator password.
-render_bundled_postgres_init() {
-  local pw="$1"
-  local init_sql=""
-  [ -f bundled/postgres-init.sql ] || return 0
-  init_sql="$(cat bundled/postgres-init.sql)"
-  init_sql="${init_sql//__SV_AUTHENTICATOR_PASSWORD__/$pw}"
-  printf '%s' "$init_sql" > bundled/postgres-init.rendered.sql
-  # 0644: the postgres container user must read the bind mount (0600 made
-  # first boot fail with "Permission denied").
-  chmod 644 bundled/postgres-init.rendered.sql
-}
-
 banner
 
 # ------------------------------------------------------------------------------
@@ -284,6 +300,14 @@ if [ ! -f "docker-compose.yml" ]; then
   echo -e "${GREEN}✓ Working directory set to ${PWD}.${RESET}\n"
 fi
 
+# Shared deploy helpers (bundled detection, .env reads, init-SQL render), also
+# used by upgrade-server.sh. Loaded here, after the clone/cd above, so a
+# curl|bash run finds the helper in the fresh checkout first.
+load_deploy_common "$PWD" "$RELEASE_REF" || {
+  echo -e "${RED}Error: could not load scripts/deploy-common.sh (no checkout copy and GitHub fetch failed). Aborting.${RESET}" >&2
+  exit 1
+}
+
 # ------------------------------------------------------------------------------
 # 3. Check Existing Configuration (.env)
 # ------------------------------------------------------------------------------
@@ -294,42 +318,32 @@ EXISTING_ADMIN_PASS=""
 if [ -f "$ENV_FILE" ]; then
   echo -e "${YELLOW}Notice: Existing .env configuration file detected.${RESET}"
 
-  if grep -q "^SECRETVAULT_MASTER_KEY=" "$ENV_FILE"; then
-    EXISTING_KEY=$(grep "^SECRETVAULT_MASTER_KEY=" "$ENV_FILE" | cut -d'=' -f2- | tr -d '"' | tr -d "'")
-    if [ -n "$EXISTING_KEY" ]; then
-      PRESERVE_MASTER_KEY="$EXISTING_KEY"
-      echo -e "${GREEN}✓ Preserving existing master key from .env file.${RESET}"
-    fi
+  EXISTING_KEY="$(sv_env_value "$ENV_FILE" SECRETVAULT_MASTER_KEY || true)"
+  if [ -n "$EXISTING_KEY" ]; then
+    PRESERVE_MASTER_KEY="$EXISTING_KEY"
+    echo -e "${GREEN}✓ Preserving existing master key from .env file.${RESET}"
   fi
 
-  if grep -q "^SECRETVAULT_UI_PASSWORD=" "$ENV_FILE"; then
-    EXISTING_ADMIN_PASS=$(grep "^SECRETVAULT_UI_PASSWORD=" "$ENV_FILE" | cut -d'=' -f2- | tr -d '"' | tr -d "'")
-  fi
+  EXISTING_ADMIN_PASS="$(sv_env_value "$ENV_FILE" SECRETVAULT_UI_PASSWORD || true)"
 
   read -rp "$(echo -e "${BOLD}Do you want to update configuration settings? [y/N]${RESET}: ")" UPDATE_CFG < /dev/tty
   if [[ ! "$UPDATE_CFG" =~ ^[Yy]$ ]]; then
     echo -e "${GREEN}Proceeding directly to container startup...${RESET}"
     echo "Starting containers..."
     # Detect bundled mode from existing config so the right compose files load.
+    # One shared rule (sv_env_is_bundled): a blank POSTGRES_PASSWORD= from
+    # .env.example does not count as bundled.
     COMPOSE_FILES=(-f docker-compose.yml)
-    if grep -q "^POSTGRES_PASSWORD=" "$ENV_FILE"; then
+    if sv_env_is_bundled "$ENV_FILE"; then
       COMPOSE_FILES+=(-f docker-compose.bundled.yml)
       # Render the untracked init SQL bundled postgres bind-mounts on first
       # boot. A hand-pulled old install has .env but no rendered copy (it is
-      # untracked), and Docker would mount a directory in its place.
-      EXISTING_SV_PW=""
-      if grep -q "^SV_AUTHENTICATOR_PASSWORD=" "$ENV_FILE"; then
-        EXISTING_SV_PW=$(grep "^SV_AUTHENTICATOR_PASSWORD=" "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'")
-      fi
-      if { [ -z "$EXISTING_SV_PW" ] || [ "$EXISTING_SV_PW" = "__SV_AUTHENTICATOR_PASSWORD__" ]; } && [ -f bundled/postgres-init.sql ]; then
-        # Pre-.env installs stamped the password into the tracked template.
-        EXISTING_SV_PW=$(sed -n "s/.*CREATE ROLE authenticator LOGIN PASSWORD '\([^']*\)'.*/\1/p" bundled/postgres-init.sql | head -n 1)
-      fi
-      if [ -z "$EXISTING_SV_PW" ] || [ "$EXISTING_SV_PW" = "__SV_AUTHENTICATOR_PASSWORD__" ]; then
+      # untracked), and Docker would mount a directory in its place. The
+      # password comes from .env, falling back to a legacy stamped template.
+      if ! sv_render_bundled_init "$PWD"; then
         echo -e "${RED}Error: bundled mode detected but no SV_AUTHENTICATOR_PASSWORD found in .env or bundled/postgres-init.sql; cannot render bundled/postgres-init.rendered.sql. Aborting.${RESET}" >&2
         exit 1
       fi
-      render_bundled_postgres_init "$EXISTING_SV_PW"
     fi
     "${DOCKER_COMPOSE_CMD[@]}" "${COMPOSE_FILES[@]}" up -d
 
@@ -410,29 +424,50 @@ case "$BACKEND_OPTION" in
     COMPOSE_FILES+=(-f docker-compose.bundled.yml)
     echo -e "${GREEN}✓ Bundled mode selected. Local PostgreSQL + PostgREST will be provisioned.${RESET}"
 
-    # Auto-generate every credential the bundled stack needs. Nothing here is
-    # operator-entered, so bundled mode is genuinely 1-click.
-    echo -e "${BOLD}Generating bundled stack credentials...${RESET}"
-    POSTGRES_DB="secretvault"
-    POSTGRES_USER="secretvault"
-    POSTGRES_PASSWORD=$(openssl rand -hex 24)
+    # Bundled credentials: preserve any already in .env. Re-running the
+    # installer to reconfigure must not rotate them — the existing Postgres
+    # volume keeps the passwords it was initialized with, so regenerating
+    # would strand the stack. Only missing values are generated.
+    echo -e "${BOLD}Preparing bundled stack credentials...${RESET}"
+    POSTGRES_DB="$(sv_env_value "$ENV_FILE" POSTGRES_DB || true)"
+    POSTGRES_DB="${POSTGRES_DB:-secretvault}"
+    POSTGRES_USER="$(sv_env_value "$ENV_FILE" POSTGRES_USER || true)"
+    POSTGRES_USER="${POSTGRES_USER:-secretvault}"
+    POSTGRES_PASSWORD="$(sv_env_value "$ENV_FILE" POSTGRES_PASSWORD || true)"
+    if [ -z "$POSTGRES_PASSWORD" ]; then
+      POSTGRES_PASSWORD=$(openssl rand -hex 24)
+    else
+      echo -e "${GREEN}✓ Preserving existing bundled Postgres password from .env.${RESET}"
+    fi
     # 32-byte JWT secret governs PostgREST API access; the app's service key is
     # an HS256 service_role JWT minted against this secret.
-    PGRST_JWT_SECRET=$(openssl rand -hex 32)
+    PGRST_JWT_SECRET="$(sv_env_value "$ENV_FILE" PGRST_JWT_SECRET || true)"
+    if [ -z "$PGRST_JWT_SECRET" ]; then
+      PGRST_JWT_SECRET=$(openssl rand -hex 32)
+    else
+      echo -e "${GREEN}✓ Preserving existing PostgREST JWT secret from .env.${RESET}"
+    fi
     SECRETVAULT_SUPABASE_SERVICE_KEY=$(mint_service_role_jwt "$PGRST_JWT_SECRET")
     # SV-AUD-013: per-install authenticator password (PostgREST↔Postgres) and the
     # raw JWT secret the app uses to mint short-lived per-request tenant tokens.
-    SV_AUTHENTICATOR_PASSWORD=$(openssl rand -hex 24)
+    # Legacy installs may only have it stamped in the tracked template.
+    SV_AUTHENTICATOR_PASSWORD="$(sv_authenticator_password "$PWD" "$ENV_FILE")"
+    if [ -z "$SV_AUTHENTICATOR_PASSWORD" ]; then
+      SV_AUTHENTICATOR_PASSWORD=$(openssl rand -hex 24)
+    else
+      echo -e "${GREEN}✓ Preserving existing authenticator password.${RESET}"
+    fi
     SECRETVAULT_PGRST_JWT_SECRET="$PGRST_JWT_SECRET"
+    SUPABASE_URL="http://postgrest-proxy:8000"
     SECRETVAULT_SUPABASE_URL="http://postgrest-proxy:8000"
     DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}"
     DB_SSL="false"
-    echo -e "${GREEN}✓ Postgres password, PostgREST JWT secret, and service key generated.${RESET}"
+    echo -e "${GREEN}✓ Bundled credentials ready (existing values preserved, missing ones generated).${RESET}"
     # SV-AUD-013: render the per-install authenticator password into an
     # UNTRACKED copy of the bundled postgres init SQL. The tracked template
     # keeps its placeholder so the checkout stays clean and
     # upgrade-server.sh can fast-forward.
-    render_bundled_postgres_init "$SV_AUTHENTICATOR_PASSWORD"
+    sv_render_bundled_init "$PWD" "$SV_AUTHENTICATOR_PASSWORD" || true
     ;;
   2)
     echo -e "${CYAN}--- Step 3: PostgreSQL Database URL ---${RESET}"

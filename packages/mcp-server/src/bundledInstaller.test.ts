@@ -27,6 +27,10 @@ const base = readFileSync(
 // installerHardening.test.ts / installerEgress.test.ts).
 const installer = readFileSync(resolve(repoRoot, "install-server.sh"), "utf8");
 
+// Shared deploy helper sourced by both install-server.sh and
+// upgrade-server.sh (bundled detection, .env reads, init-SQL rendering).
+const deployCommon = readFileSync(resolve(repoRoot, "scripts/deploy-common.sh"), "utf8");
+
 describe("#93 bundled PostgreSQL — postgres service", () => {
   it("uses postgres:16-alpine", () => {
     expect(bundled).toMatch(/image:\s*postgres:16-alpine/);
@@ -126,8 +130,10 @@ describe("#94 bundled PostgREST sidecar — full stack", () => {
 
   it("renders the authenticator password into an untracked copy instead of editing the tracked template", () => {
     const install = readFileSync(resolve(repoRoot, "install-server.sh"), "utf8");
-    expect(install).toMatch(/postgres-init\.rendered\.sql/);
-    expect(install).toMatch(/__SV_AUTHENTICATOR_PASSWORD__/);
+    // Rendering lives in the shared helper both deploy scripts source.
+    expect(install).toMatch(/sv_render_bundled_init/);
+    expect(deployCommon).toMatch(/postgres-init\.rendered\.sql/);
+    expect(deployCommon).toMatch(/__SV_AUTHENTICATOR_PASSWORD__/);
     // The tracked template must never be sed-edited in place: that made every
     // bundled checkout dirty and refused upgrades. (Regression: the old sed
     // also missed its closing slash and aborted bundled installs.)
@@ -246,9 +252,33 @@ describe("#94 installer — bundled backend selector", () => {
   });
 
   it("preserves backwards compatibility: existing-config fast path detects bundled mode", () => {
-    // Re-running against an existing bundled .env must reload the bundled overlay.
-    expect(installer).toMatch(/grep -q "\^POSTGRES_PASSWORD=" "\$ENV_FILE"/);
+    // Re-running against an existing bundled .env must reload the bundled overlay,
+    // using the one shared detection rule (blank POSTGRES_PASSWORD= from
+    // .env.example must NOT count as bundled).
+    expect(installer).toMatch(/sv_env_is_bundled "\$ENV_FILE"/);
+    expect(deployCommon).toMatch(/sv_env_is_bundled\(\)/);
+    expect(deployCommon).toMatch(/sv_env_value "\$file" POSTGRES_PASSWORD/);
+    expect(deployCommon).toMatch(/sv_env_value "\$file" PGRST_JWT_SECRET/);
     expect(installer).toMatch(/COMPOSE_FILES\+=\(-f docker-compose\.bundled\.yml\)/);
+  });
+
+  it("preserves existing bundled secrets when re-running to reconfigure", () => {
+    // The existing Postgres volume keeps the passwords it was initialized
+    // with; regenerating on reconfigure would strand the stack. Existing
+    // .env values are reused and only missing ones are generated.
+    expect(installer).toMatch(/POSTGRES_PASSWORD="\$\(sv_env_value "\$ENV_FILE" POSTGRES_PASSWORD \|\| true\)"/);
+    expect(installer).toMatch(/PGRST_JWT_SECRET="\$\(sv_env_value "\$ENV_FILE" PGRST_JWT_SECRET \|\| true\)"/);
+    expect(installer).toMatch(/SV_AUTHENTICATOR_PASSWORD="\$\(sv_authenticator_password/);
+  });
+
+  it("uses the same image for migrate as for the app and passes the migrations baseline", () => {
+    const migrateBlock = bundled.split(/^  migrate:/m).pop()!.split(/^  postgrest:/m).shift()!;
+    expect(migrateBlock).toMatch(/image:.*\$\{SECRETVAULT_IMAGE:-secretvault-mcp:latest\}/);
+    expect(migrateBlock).toMatch(/SECRETVAULT_MIGRATIONS_BASELINE:/);
+    // The runtime app must carry no usable direct database URL: the overlay
+    // blanks the env_file value and keeps the app off the backend network.
+    const appBlock = bundled.split(/^  secretvault-mcp:/m).pop()!;
+    expect(appBlock).toMatch(/SECRETVAULT_DATABASE_URL:\s*""/);
   });
 });
 

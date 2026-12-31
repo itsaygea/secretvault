@@ -67,22 +67,45 @@ cd secretvault
 # 2. Prepare environment configuration
 cp .env.example .env
 
-# 3. Generate 32-byte master key & edit .env
-openssl rand -hex 32
-nano .env # Paste master key and database connection parameters
+# 3. Generate keys & edit .env (paste each value into .env)
+MASTER_KEY=$(openssl rand -hex 32)          # -> SECRETVAULT_MASTER_KEY=
+POSTGRES_PASSWORD=$(openssl rand -hex 24)   # -> POSTGRES_PASSWORD= (bundled only)
+PGRST_JWT_SECRET=$(openssl rand -hex 32)    # -> PGRST_JWT_SECRET= and SECRETVAULT_PGRST_JWT_SECRET= (same value, bundled only)
+SV_AUTHENTICATOR_PASSWORD=$(openssl rand -hex 24) # -> SV_AUTHENTICATOR_PASSWORD= (bundled only)
+nano .env # Paste the generated values (external mode: fill SECRETVAULT_DATABASE_URL etc. instead)
 
-# 4. Restrict file permissions & launch stack
+# 4. (Bundled only) Mint the service_role key PostgREST expects — an HS256
+# JWT signed with PGRST_JWT_SECRET — and paste it into
+# SECRETVAULT_SUPABASE_SERVICE_KEY= :
+b64url() { openssl base64 -A | tr '/+' '_-' | tr -d '='; }
+header=$(printf '{"alg":"HS256","typ":"JWT"}' | b64url)
+payload=$(printf '{"role":"service_role","iss":"secretvault-bundled","iat":1735689600,"exp":4070908800,"ref":"bundled"}' | b64url)
+signing_input="$header.$payload"
+sig=$(printf '%s' "$signing_input" | openssl dgst -sha256 -mac HMAC -macopt "key:$PGRST_JWT_SECRET" -binary | b64url)
+echo "$signing_input.$sig"
+
+# 5. (Bundled only) Render the postgres init SQL with your authenticator
+# password. The tracked template keeps its placeholder; the postgres
+# container mounts this rendered copy on first boot:
+sed "s/__SV_AUTHENTICATOR_PASSWORD__/$SV_AUTHENTICATOR_PASSWORD/" bundled/postgres-init.sql > bundled/postgres-init.rendered.sql
+chmod 644 bundled/postgres-init.rendered.sql
+
+# 6. Restrict file permissions & launch stack
 chmod 600 .env
-# The base compose file runs only the SecretVault server and expects an
-# external PostgreSQL/Supabase (SECRETVAULT_DATABASE_URL etc. in .env).
-# For an all-in-one stack (bundled PostgreSQL + PostgREST), add the overlay:
-# docker compose -f docker-compose.yml -f docker-compose.bundled.yml up -d
+# External PostgreSQL/Supabase: the base file only.
 docker compose up -d
+# All-in-one bundled stack (bundled PostgreSQL + PostgREST; needs steps 3-5):
+# docker compose -f docker-compose.yml -f docker-compose.bundled.yml up -d
 
-# 5. Verify health check & access Web UI
+# 7. Verify health check & access Web UI
 curl http://localhost:3004/health/ready
 # Open http://localhost:3004/ui in browser
 ```
+
+> The 1-line installer (Option 1A) automates steps 3–5 for bundled mode —
+> generating the credentials, minting the service key, and rendering the
+> init SQL. If you re-run it to reconfigure an existing bundled install, it
+> preserves the existing database/JWT/authenticator passwords.
 
 For an existing source checkout, use the backup-first server updater:
 

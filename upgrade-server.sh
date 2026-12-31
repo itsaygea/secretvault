@@ -25,6 +25,38 @@
 set -euo pipefail
 umask 077
 
+# Locate this script for helper lookup. Empty when piped (curl | bash -s),
+# where BASH_SOURCE does not name a real file.
+SV_SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+case "$SV_SCRIPT_PATH" in
+  /*) ;;
+  */*)
+    _sv_dir="$(cd -- "$(dirname -- "$SV_SCRIPT_PATH")" 2>/dev/null && pwd)" || _sv_dir=""
+    if [ -n "${_sv_dir:-}" ]; then SV_SCRIPT_PATH="$_sv_dir/$(basename -- "$SV_SCRIPT_PATH")"; else SV_SCRIPT_PATH=""; fi
+    ;;
+  *) SV_SCRIPT_PATH="" ;;
+esac
+unset _sv_dir
+
+# Load scripts/deploy-common.sh, shared with install-server.sh. Lookup order:
+# next to this script, then the deployment checkout ($1), then a GitHub fetch
+# at ref ($2, default main) for curl|bash runs against an older checkout.
+# The helper reads .env by parsing, never eval or source .env.
+load_deploy_common() {
+  local checkout_dir="${1:-$PWD}" ref="${2:-main}" dir="" tmp=""
+  if [ -n "$SV_SCRIPT_PATH" ]; then
+    dir="$(dirname -- "$SV_SCRIPT_PATH")"
+    if [ -f "$dir/scripts/deploy-common.sh" ]; then . "$dir/scripts/deploy-common.sh"; return 0; fi
+  fi
+  if [ -f "$checkout_dir/scripts/deploy-common.sh" ]; then . "$checkout_dir/scripts/deploy-common.sh"; return 0; fi
+  case "$ref" in *[!A-Za-z0-9._/-]*|*..*|/*|-*) ref="main" ;; esac
+  command -v curl >/dev/null 2>&1 || return 1
+  tmp="$(mktemp)" || return 1
+  curl -fsSL "https://raw.githubusercontent.com/itsaygea/secretvault/${ref}/scripts/deploy-common.sh" -o "$tmp" || { rm -f "$tmp"; return 1; }
+  . "$tmp"
+  rm -f "$tmp"
+}
+
 readonly UPDATE_REPOSITORY="itsaygea/secretvault"
 readonly UPDATE_REPOSITORY_URL="https://github.com/${UPDATE_REPOSITORY}.git"
 readonly UPDATE_API_URL="https://api.github.com/repos/${UPDATE_REPOSITORY}/commits/main"
@@ -166,25 +198,6 @@ validate_app_dir() {
   esac
 }
 
-read_env_value() {
-  local key="$1"
-  local line=""
-  local value=""
-
-  line="$(awk -v wanted="${key}=" 'index($0, wanted) == 1 { line = $0 } END { print line }' "$ENV_FILE")"
-  [ -n "$line" ] || return 1
-  value="${line#*=}"
-
-  # install-server.sh writes single-quoted values. Strip only a matching pair;
-  # never eval or source .env because it contains credential material.
-  if [[ "$value" == \'*\' ]]; then
-    value="${value:1:${#value}-2}"
-  elif [[ "$value" == \"*\" ]]; then
-    value="${value:1:${#value}-2}"
-  fi
-  printf '%s' "$value"
-}
-
 validate_commit() {
   [[ "$1" =~ $COMMIT_SHA_RE ]]
 }
@@ -229,7 +242,7 @@ detect_compose_mode() {
     USE_CADDY=false
     USE_DIST=false
     if [[ "$labels" == *docker-compose.bundled.yml* ]] || \
-       { [ -z "$labels" ] && grep -Eq '^POSTGRES_PASSWORD=.+' "$ENV_FILE" && grep -Eq '^PGRST_JWT_SECRET=.+' "$ENV_FILE"; }; then
+       { [ -z "$labels" ] && sv_env_is_bundled "$ENV_FILE"; }; then
       USE_BUNDLED=true
     fi
     [[ "$labels" == *docker-compose.caddy.yml* ]] && USE_CADDY=true
@@ -269,37 +282,17 @@ check_backup_tools() {
   fi
 }
 
-legacy_authenticator_password() {
-  # Password precedence: .env (written by every installer version), then the
-  # legacy installer-stamped tracked template. Prints empty when neither has
-  # a real password (pristine placeholder).
-  local pw=""
-  pw="$(read_env_value SV_AUTHENTICATOR_PASSWORD || true)"
-  if [ -z "$pw" ] && [ -f "$APP_DIR/bundled/postgres-init.sql" ]; then
-    pw="$(sed -n "s/.*CREATE ROLE authenticator LOGIN PASSWORD '\([^']*\)'.*/\1/p" "$APP_DIR/bundled/postgres-init.sql" | head -n 1)"
-    [ "$pw" = "__SV_AUTHENTICATOR_PASSWORD__" ] && pw=""
-  fi
-  printf '%s' "$pw"
-}
-
 render_bundled_init_sql() {
   # Render the untracked init SQL the bundled postgres container mounts on
-  # first boot, from the tracked template + the preserved password.
+  # first boot, from the tracked template + the preserved password (shared
+  # helper). A missing password warns instead of failing the upgrade: an
+  # existing volume already has its roles, so the render only matters for a
+  # fresh volume, where Compose will surface the problem loudly.
   [ "$USE_BUNDLED" = true ] || return 0
   [ -f "$APP_DIR/bundled/postgres-init.sql" ] || return 0
-  local pw=""
-  local content=""
-  pw="$(legacy_authenticator_password)"
-  if [ -z "$pw" ]; then
+  if ! sv_render_bundled_init "$APP_DIR"; then
     warn "no SV_AUTHENTICATOR_PASSWORD found; leaving bundled/postgres-init.rendered.sql untouched"
-    return 0
   fi
-  content="$(cat "$APP_DIR/bundled/postgres-init.sql")"
-  content="${content//__SV_AUTHENTICATOR_PASSWORD__/$pw}"
-  printf '%s' "$content" > "$APP_DIR/bundled/postgres-init.rendered.sql"
-  # 0644: the postgres container user must read the bind mount on first boot
-  # (0600 fails init with "Permission denied").
-  chmod 644 "$APP_DIR/bundled/postgres-init.rendered.sql"
 }
 
 heal_legacy_bundled_init() {
@@ -324,7 +317,7 @@ heal_legacy_bundled_init() {
   local head_content=""
   local work_content=""
   local expected=""
-  stamped="$(sed -n "s/.*CREATE ROLE authenticator LOGIN PASSWORD '\([^']*\)'.*/\1/p" "$APP_DIR/bundled/postgres-init.sql" | head -n 1)"
+  stamped="$(sv_stamped_authenticator_password "$APP_DIR")"
   head_content="$(git -C "$APP_DIR" show HEAD:bundled/postgres-init.sql)" || \
     die "cannot read bundled/postgres-init.sql from HEAD; refusing to discard local changes"
   work_content="$(cat "$APP_DIR/bundled/postgres-init.sql")"
@@ -340,7 +333,7 @@ heal_legacy_bundled_init() {
   # renders keep using it after the tracked template is restored (and do
   # not warn that no password was found).
   local env_pw=""
-  env_pw="$(read_env_value SV_AUTHENTICATOR_PASSWORD || true)"
+  env_pw="$(sv_env_value "$ENV_FILE" SV_AUTHENTICATOR_PASSWORD || true)"
   if [ -z "$env_pw" ] || [ "$env_pw" = "__SV_AUTHENTICATOR_PASSWORD__" ]; then
     local env_tmp=""
     local line=""
@@ -511,8 +504,10 @@ backup_database() {
   if [ "$USE_BUNDLED" = true ]; then
     local postgres_user="secretvault"
     local postgres_db="secretvault"
-    postgres_user="$(read_env_value POSTGRES_USER || printf '%s' 'secretvault')"
-    postgres_db="$(read_env_value POSTGRES_DB || printf '%s' 'secretvault')"
+    postgres_user="$(sv_env_value "$ENV_FILE" POSTGRES_USER || printf '%s' 'secretvault')"
+    postgres_db="$(sv_env_value "$ENV_FILE" POSTGRES_DB || printf '%s' 'secretvault')"
+    [ -n "$postgres_user" ] || postgres_user="secretvault"
+    [ -n "$postgres_db" ] || postgres_db="secretvault"
     compose ps -q postgres | grep -q . || die "bundled postgres service is not running; start the stack before upgrading"
     compose exec -T postgres pg_dump -U "$postgres_user" -d "$postgres_db" \
       --schema=secretvault --format=custom > "$BACKUP_DIR/secretvault.pg_dump"
@@ -521,7 +516,7 @@ backup_database() {
     require_command pg_dump
     require_command pg_dumpall
     local database_url=""
-    database_url="$(read_env_value SECRETVAULT_DATABASE_URL || true)"
+    database_url="$(sv_env_value "$ENV_FILE" SECRETVAULT_DATABASE_URL || true)"
     [ -n "$database_url" ] || die "SECRETVAULT_DATABASE_URL is missing from .env"
     local PG_DSN=""
     prepare_password_safe_dsn "$database_url"
@@ -638,6 +633,26 @@ wait_for_readiness() {
 deploy_release() {
   notice "Applying the release with the existing Compose topology"
   verify_compose_config || die "updated Compose configuration is invalid; no container restart was attempted"
+  if [ "$USE_BUNDLED" = true ]; then
+    # Do not rely on Compose re-running a completed one-shot `migrate`
+    # service during `up`: with the service container already exited 0,
+    # `up` may skip it even when the new image carries a new migration, and
+    # the app would start against the old schema. Build the new image, make
+    # sure Postgres is up, then run migrations explicitly. The runner is
+    # idempotent (history table) and NOTIFYs PostgREST to reload its schema
+    # cache, so an already-running PostgREST picks up new tables/RPCs. A
+    # migration failure aborts before any app container is touched.
+    compose build || die "bundled image build failed; no container restart was attempted"
+    compose up -d postgres || die "could not start the bundled postgres service"
+    if ! compose run --rm migrate; then
+      if [ -d "$BACKUP_DIR" ]; then
+        die "bundled database migrations failed (see migrate output above); the app was not restarted. Database backup is at: $BACKUP_DIR"
+      else
+        die "bundled database migrations failed (see migrate output above); the app was not restarted. No backup was taken for this run (already-at-release re-apply)."
+      fi
+    fi
+    ok "bundled migrations applied (migrate one-shot)"
+  fi
   compose up -d --build
   if ! wait_for_readiness; then
     echo -e "${RED}SecretVault did not become ready after 120 seconds.${RESET}" >&2
@@ -671,6 +686,11 @@ main() {
   require_command tr
 
   validate_app_dir
+  # Shared helpers (bundled detection, .env reads, init-SQL render). Loaded
+  # after APP_DIR is known so a curl|bash run can find the helper in the
+  # deployment checkout, falling back to a GitHub fetch at the pinned ref.
+  load_deploy_common "$APP_DIR" "${RELEASE_REF:-main}" || \
+    die "could not load scripts/deploy-common.sh (no checkout copy and GitHub fetch failed)"
   select_compose_binary
   detect_compose_mode
   check_backup_tools

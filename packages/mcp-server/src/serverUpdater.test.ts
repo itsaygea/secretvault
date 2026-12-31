@@ -54,8 +54,11 @@ describe("server updater safety contract (SV-AUD-015)", () => {
   it("bundled-mode env fallback requires non-empty values and reports a missing backup honestly", () => {
     // .env.example ships empty POSTGRES_PASSWORD=, so an external install
     // copied from it must not be misdetected as bundled.
-    expect(script).toMatch(/grep -Eq '\^POSTGRES_PASSWORD=\.\+'/);
-    expect(script).toMatch(/grep -Eq '\^PGRST_JWT_SECRET=\.\+'/);
+    const deployCommon = readFileSync(resolve(root, "scripts/deploy-common.sh"), "utf8");
+    expect(script).toMatch(/sv_env_is_bundled "\$ENV_FILE"/);
+    expect(deployCommon).toMatch(/sv_env_is_bundled\(\)/);
+    expect(deployCommon).toMatch(/sv_env_value "\$file" POSTGRES_PASSWORD/);
+    expect(deployCommon).toMatch(/sv_env_value "\$file" PGRST_JWT_SECRET/);
     // The already-at-release path may take no backup; the failure message
     // must not point at a directory that was never created.
     expect(script).toMatch(/if \[ -d "\$BACKUP_DIR" \]; then/);
@@ -138,6 +141,10 @@ describe("server updater safety contract (SV-AUD-015)", () => {
 
   it("keeps Compose interpolation tied to the existing environment and verifies readiness", () => {
     expect(script).toMatch(/--env-file \"\$ENV_FILE\"/);
+    // Bundled upgrades must not rely on Compose re-running a completed
+    // one-shot migrate service during `up`; the updater runs it explicitly
+    // (idempotent, NOTIFYs PostgREST) before bringing the app up.
+    expect(script).toMatch(/compose run --rm migrate/);
     expect(script).toMatch(/compose up -d --build/);
     expect(script).toMatch(/health\/ready/);
     expect(script).toMatch(/compose exec -T secretvault-mcp wget/);
