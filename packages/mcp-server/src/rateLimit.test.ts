@@ -173,9 +173,10 @@ describe("rate limiter — store failure is fail-closed", () => {
   });
 });
 
+const fakeClient = (rpc: (...args: any[]) => Promise<{ data: unknown; error: { message: string } | null }>) =>
+  ({ rpc }) as any;
+
 describe("SupabaseRateLimitStore — RPC result parsing", () => {
-  const fakeClient = (rpc: () => Promise<{ data: unknown; error: { message: string } | null }>) =>
-    ({ rpc }) as any;
 
   it("reads the array-shaped row returned by rate_limit_charge and enforces the limit", async () => {
     let count = 0;
@@ -195,6 +196,14 @@ describe("SupabaseRateLimitStore — RPC result parsing", () => {
     expect((await limiter.check(parts, opts)).allowed).toBe(false);
   });
 
+  it("accepts non-negative integer strings (bigint-safe transport) for count and cooldown", async () => {
+    const store = new SupabaseRateLimitStore(fakeClient(async () => ({
+      data: [{ current_count: "2", cooldown_until: "1700000000000" }],
+      error: null,
+    })));
+    await expect(store.charge("k", 1)).resolves.toEqual({ count: 2, cooldownUntil: 1_700_000_000_000 });
+  });
+
   it("throws on a missing or malformed row instead of defaulting the count", async () => {
     const malformed = [
       null,
@@ -205,6 +214,15 @@ describe("SupabaseRateLimitStore — RPC result parsing", () => {
       [{ current_count: null, cooldown_until: 0 }],
       [{ current_count: "", cooldown_until: 0 }],
       [{ current_count: 1, cooldown_until: undefined }],
+      // Only non-negative integers are valid; negatives/fractions fail closed.
+      [{ current_count: -1, cooldown_until: 0 }],
+      [{ current_count: 1.5, cooldown_until: 0 }],
+      [{ current_count: "1.5", cooldown_until: 0 }],
+      [{ current_count: "-2", cooldown_until: 0 }],
+      [{ current_count: true, cooldown_until: 0 }],
+      [{ current_count: Number.NaN, cooldown_until: 0 }],
+      [{ current_count: 1, cooldown_until: -5 }],
+      [{ current_count: 1, cooldown_until: 0.5 }],
     ];
     for (const data of malformed) {
       const store = new SupabaseRateLimitStore(fakeClient(async () => ({ data, error: null })));
@@ -215,5 +233,66 @@ describe("SupabaseRateLimitStore — RPC result parsing", () => {
       error: { message: "denied" },
     })));
     await expect(errored.charge("k", 1)).rejects.toThrow(/rate_limit_charge failed/);
+  });
+});
+
+describe("SupabaseRateLimitStore — setCooldown is one atomic write", () => {
+  it("calls only the rate_limit_set_cooldown RPC (no read-then-write) and surfaces errors", async () => {
+    const calls: unknown[] = [];
+    const supabase = {
+      rpc: async (name: string, args: unknown) => {
+        calls.push({ name, args });
+        return { data: (args as { p_cooldown_until: number }).p_cooldown_until, error: null };
+      },
+      from: () => { throw new Error("setCooldown must not use table read/update"); },
+    } as any;
+    const store = new SupabaseRateLimitStore(supabase);
+    await store.setCooldown("k", 1_700_000_060_000);
+    expect(calls).toEqual([
+      { name: "rate_limit_set_cooldown", args: { p_bucket_key: "k", p_cooldown_until: 1_700_000_060_000 } },
+    ]);
+
+    const errored = new SupabaseRateLimitStore(
+      fakeClient(async () => ({ data: null, error: { message: "denied" } })) as any,
+    );
+    await expect(errored.setCooldown("k", 1)).rejects.toThrow(/rate_limit_set_cooldown failed/);
+
+    const malformed = new SupabaseRateLimitStore(
+      fakeClient(async () => ({ data: "nope", error: null })) as any,
+    );
+    await expect(malformed.setCooldown("k", 1)).rejects.toThrow(/rate_limit_set_cooldown failed/);
+  });
+
+  it("rejects a non-non-negative-integer cooldown without touching the store", async () => {
+    let called = false;
+    const store = new SupabaseRateLimitStore(fakeClient(async () => {
+      called = true;
+      return { data: 0, error: null };
+    }) as any);
+    await expect(store.setCooldown("k", -1)).rejects.toThrow(/non-negative integer/);
+    await expect(store.setCooldown("k", 1.5)).rejects.toThrow(/non-negative integer/);
+    expect(called).toBe(false);
+  });
+});
+
+describe("rate limiter — failed cooldown write stays denied", () => {
+  it("denies with storeError when persisting the cooldown fails", async () => {
+    const store = {
+      charge: async () => ({ count: OPTS.maxRequests + 1, cooldownUntil: 0 }),
+      setCooldown: async () => { throw new Error("db down"); },
+    };
+    const limiter = new RateLimiter(store as any, fakeClock());
+    const res = await limiter.check({ scope: "login", ip: "1.2.3.4", identity: "u" }, OPTS);
+    expect(res.allowed).toBe(false);
+    expect(res.storeError).toBe(true);
+    expect(res.retryAfterSeconds).toBeGreaterThan(0);
+  });
+
+  it("memory store never shortens an active cooldown", async () => {
+    const store = new MemoryRateLimitStore();
+    await store.charge("k", 0);
+    await store.setCooldown("k", 5_000);
+    await store.setCooldown("k", 1_000);
+    expect((await store.charge("k", 0)).cooldownUntil).toBe(5_000);
   });
 });

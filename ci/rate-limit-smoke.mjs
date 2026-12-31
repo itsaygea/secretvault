@@ -5,7 +5,9 @@
 //   1. Pre-auth login succeeds against the shared Postgres rate-limit store.
 //   2. A session token can make an authenticated call (tenant JWT minted from
 //      SECRETVAULT_PGRST_JWT_SECRET, RLS enforced by the database).
-//   3. Repeated login attempts are denied with 429 by the real limiter.
+//   3. Repeated login attempts are denied with 429 by the real limiter —
+//      proven a genuine limit, not a store failure, by requiring several
+//      401s first and a Retry-After + RATE_LIMITED envelope on the 429.
 //
 // Usage: node ci/rate-limit-smoke.mjs http://localhost:3004 admin ci-password
 
@@ -26,7 +28,7 @@ async function postLogin(body) {
   const text = await res.text();
   let json = null;
   try { json = text ? JSON.parse(text) : null; } catch {}
-  return { status: res.status, json, text };
+  return { status: res.status, json, text, retryAfter: res.headers.get("retry-after") };
 }
 
 async function main() {
@@ -51,16 +53,35 @@ async function main() {
   // A fresh identity avoids the successful login's account bucket. The shared
   // source-IP login bucket is still charged, so repeated 401s must turn into 429.
   const probe = `ci-ratelimit-probe-${Date.now()}`;
-  const statuses = [];
+  const attempts = [];
   for (let i = 0; i < 15; i += 1) {
     const res = await postLogin({ username: probe, password: "wrong-password" });
-    statuses.push(res.status);
+    attempts.push(res);
     if (res.status === 429) break;
   }
-  if (statuses.includes(401) && statuses.includes(429)) {
-    ok(`repeated login attempts rate-limit with 429 (statuses: ${statuses.join(",")})`);
+  const statuses = attempts.map((a) => a.status);
+  const limitedIndex = attempts.findIndex((a) => a.status === 429);
+  const limited = limitedIndex >= 0 ? attempts[limitedIndex] : null;
+  const beforeLimit = limitedIndex >= 0 ? attempts.slice(0, limitedIndex) : attempts;
+
+  if (!limited) {
+    fail(`expected a 429 from repeated login attempts; got: ${statuses.join(",")}`);
   } else {
-    fail(`expected 401 then 429 from repeated login attempts; got: ${statuses.join(",")}`);
+    // A store failure also surfaces as 429 (fail-closed), so a bare 429 proves
+    // nothing: require several genuine 401s first, then a 429 carrying the
+    // real-limit envelope and a positive Retry-After.
+    if (beforeLimit.length < 3 || beforeLimit.some((a) => a.status !== 401)) {
+      fail(`429 must follow several 401s (not a store failure on first attempt); got: ${statuses.join(",")}`);
+    } else if (limited.json?.error?.code !== "RATE_LIMITED") {
+      fail(`429 body is not the RATE_LIMITED envelope: ${limited.text}`);
+    } else {
+      const retryAfter = Number(limited.retryAfter);
+      if (!Number.isInteger(retryAfter) || retryAfter <= 0) {
+        fail(`429 missing a positive Retry-After header (got: ${limited.retryAfter})`);
+      } else {
+        ok(`repeated login attempts rate-limit with 429 after ${beforeLimit.length} 401s (Retry-After: ${retryAfter}s)`);
+      }
+    }
   }
 
   if (failures > 0) {

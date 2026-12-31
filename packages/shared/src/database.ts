@@ -483,6 +483,10 @@ export interface Database {
         Args: { p_before_window_start: number };
         Returns: undefined;
       };
+      rate_limit_set_cooldown: {
+        Args: { p_bucket_key: string; p_cooldown_until: number };
+        Returns: number;
+      };
       bump_session_epoch: {
         Args: { p_user_id: string };
         Returns: number;

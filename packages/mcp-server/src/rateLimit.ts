@@ -222,6 +222,18 @@ export interface RateLimitStore {
   setCooldown(bucketKey: string, cooldownUntil: number): Promise<void>;
 }
 
+/** Parse a store value that must be a non-negative integer; null otherwise. */
+function nonNegativeInteger(v: unknown): number | null {
+  if (typeof v === "number") {
+    return Number.isSafeInteger(v) && v >= 0 ? v : null;
+  }
+  if (typeof v === "string" && /^\d+$/.test(v.trim())) {
+    const n = Number(v.trim());
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  return null;
+}
+
 /** In-memory store. SHARED state lives on the instance, so two `RateLimiter`
  *  instances built over the SAME `MemoryRateLimitStore` enforce jointly — this
  *  is how the two-replica property is asserted without a live database. */
@@ -244,6 +256,9 @@ export class MemoryRateLimitStore implements RateLimitStore {
   }
 
   async setCooldown(bucketKey: string, cooldownUntil: number): Promise<void> {
+    if (!Number.isSafeInteger(cooldownUntil) || cooldownUntil < 0) {
+      throw new Error("setCooldown: cooldownUntil must be a non-negative integer");
+    }
     const rec = this.counts.get(bucketKey);
     if (rec) {
       if (cooldownUntil > rec.cooldownUntil) rec.cooldownUntil = cooldownUntil;
@@ -273,30 +288,30 @@ export class SupabaseRateLimitStore implements RateLimitStore {
     });
     // Fail-closed: if the shared store is unreachable or returns a malformed row,
     // deny the attempt rather than letting the outage default the count to 1.
+    // Only non-negative integers are valid counts/cooldowns; anything else
+    // (negatives, fractions, non-numeric) is a store failure, not a verdict.
     const row = Array.isArray(data) ? data[0] : undefined;
-    const rawCount: unknown = row?.current_count;
-    const rawCooldown: unknown = row?.cooldown_until;
-    const validNumeric = (v: unknown) =>
-      (typeof v === "number" || (typeof v === "string" && v.trim() !== "")) &&
-      Number.isFinite(Number(v));
-    if (error || !row || !validNumeric(rawCount) || !validNumeric(rawCooldown)) {
+    const count = row ? nonNegativeInteger(row.current_count) : null;
+    const cooldownUntil = row ? nonNegativeInteger(row.cooldown_until) : null;
+    if (error || !row || count === null || cooldownUntil === null) {
       throw new Error(`rate_limit_charge failed: ${error?.message ?? "malformed row"}`);
     }
-    return { count: Number(rawCount), cooldownUntil: Number(rawCooldown) };
+    return { count, cooldownUntil };
   }
 
   async setCooldown(bucketKey: string, cooldownUntil: number): Promise<void> {
-    // Never shorten an active cooldown: read the current value and only widen it.
-    const { data: cur } = await this.supabase
-      .from("rate_limit_buckets")
-      .select("cooldown_until")
-      .eq("bucket_key", bucketKey)
-      .maybeSingle();
-    if (cur && cooldownUntil <= (cur.cooldown_until ?? 0)) return;
-    await this.supabase
-      .from("rate_limit_buckets")
-      .update({ cooldown_until: cooldownUntil, updated_at: new Date().toISOString() })
-      .eq("bucket_key", bucketKey);
+    if (!Number.isSafeInteger(cooldownUntil) || cooldownUntil < 0) {
+      throw new Error("setCooldown: cooldownUntil must be a non-negative integer");
+    }
+    // Single atomic never-shorten write (GREATEST upsert in the RPC); a
+    // read-then-write here could shorten a cooldown a peer just extended.
+    const { data, error } = await this.supabase.rpc("rate_limit_set_cooldown", {
+      p_bucket_key: bucketKey,
+      p_cooldown_until: cooldownUntil,
+    });
+    if (error || nonNegativeInteger(data) === null) {
+      throw new Error(`rate_limit_set_cooldown failed: ${error?.message ?? "malformed row"}`);
+    }
   }
 }
 
@@ -435,7 +450,19 @@ export class RateLimiter {
     const multiplier = 2 ** exponent; // 1, 2, 4, or 8
     const cooldown = Math.min(options.maxCooldownMs, options.cooldownMs * multiplier);
     const cooldownUntil = now + cooldown;
-    await this.store.setCooldown(bucketKey, cooldownUntil).catch(() => undefined);
+    try {
+      await this.store.setCooldown(bucketKey, cooldownUntil);
+    } catch {
+      // Fail-closed: without a persisted cooldown the next window would
+      // silently grant a fresh budget, so this attempt stays denied.
+      return {
+        allowed: false,
+        remaining: 0,
+        retryAfterSeconds: Math.ceil(cooldown / 1000),
+        bucketKey,
+        storeError: true,
+      };
+    }
 
     return {
       allowed: false,

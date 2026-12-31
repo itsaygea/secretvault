@@ -162,7 +162,7 @@ secretvault/
 │   ├── admin/           # Management client (@secretvault/admin)
 │   ├── bridge/          # Deprecated proxy compatibility adapter
 │   └── sdk/             # Deprecated migration alias
-├── supabase/migrations/ # PostgreSQL schema migrations (001 - 030)
+├── supabase/migrations/ # PostgreSQL schema migrations (001 - 031)
 ├── docs/                # Public user guides (install, usage, security, ops)
 ├── Dockerfile           # Multi-stage production container build
 └── docker-compose.yml   # Production Docker Compose distribution

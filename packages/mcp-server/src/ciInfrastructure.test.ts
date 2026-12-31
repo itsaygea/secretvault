@@ -78,6 +78,22 @@ describe("tenant service-role privilege boundary", () => {
     const text = readFileSync(join(migrationsDir, "030_remove_proxy_service_role_policy.sql"), "utf8");
     expect(text).toMatch(/DROP POLICY IF EXISTS proxy_access_tokens_service_role/);
   });
+
+  it("opens only rate_limit_buckets to service_role for pre-auth limiting (031)", () => {
+    const text = readFileSync(join(migrationsDir, "031_rate_limit_service_role_policy.sql"), "utf8");
+    expect(text).toMatch(
+      /CREATE POLICY rate_limit_buckets_service_role ON secretvault\.rate_limit_buckets\s+TO service_role USING \(true\) WITH CHECK \(true\)/,
+    );
+    expect(text).toMatch(/GRANT SELECT, INSERT, UPDATE, DELETE ON secretvault\.rate_limit_buckets TO service_role/);
+    expect(text).toMatch(/GRANT EXECUTE ON FUNCTION secretvault\.rate_limit_charge\(TEXT, BIGINT\) TO service_role/);
+    // The atomic never-shorten cooldown RPC ships in the same migration.
+    expect(text).toMatch(/CREATE OR REPLACE FUNCTION secretvault\.rate_limit_set_cooldown/);
+    expect(text).toMatch(/GREATEST\(secretvault\.rate_limit_buckets\.cooldown_until, p_cooldown_until\)/);
+    // No tenant table is opened to service_role by this migration.
+    for (const table of ["secrets", "access_logs", "service_profiles", "client_applications", "webauthn_credentials", "totp_secrets", "proxy_access_tokens"]) {
+      expect(text).not.toMatch(new RegExp(`secretvault\\.${table}\\b`));
+    }
+  });
 });
 
 describe("SV-029 CI PostgREST stack", () => {
@@ -117,6 +133,10 @@ describe("SV-029 CI PostgREST stack", () => {
     expect(script).toMatch(/\/api\/auth\/login/);
     expect(script).toMatch(/\/api\/me/);
     expect(script).toMatch(/429/);
+    // The 429 must be proven a real limit, not a store failure: a Retry-After
+    // header is required and it may only follow several 401s.
+    expect(script).toMatch(/Retry-After/);
+    expect(script).toMatch(/RATE_LIMITED/);
   });
 
   it("the mock Supabase server has been removed", () => {
@@ -136,7 +156,8 @@ describe("SV-029 CI PostgREST stack", () => {
     const init = readFileSync(join(repoRoot, "ci", "postgres-init.sql"), "utf8");
     expect(init).toMatch(/CREATE ROLE authenticator LOGIN/);
     expect(init).toMatch(/CREATE ROLE anon NOLOGIN/);
-    expect(init).toMatch(/CREATE ROLE service_role NOLOGIN BYPASSRLS/);
+    expect(init).toMatch(/CREATE ROLE service_role NOLOGIN;/);
+    expect(init).not.toMatch(/service_role NOLOGIN BYPASSRLS/);
     expect(init).toMatch(/IN ROLE sv_runtime, service_role, anon/);
   });
 });
