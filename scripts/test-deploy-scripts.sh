@@ -789,6 +789,60 @@ assert_contains "i10 pgrst secret preserved" "$APP/.env" "SECRETVAULT_PGRST_JWT_
 assert_contains "i10 admin password preserved" "$APP/.env" "SECRETVAULT_UI_PASSWORD='oldadminpass'"
 assert_not_contains "i10 example supabase url not written" "$APP/.env" "supabase.example.com"
 
+echo "== install: reconfigure Enter-keeps decoded/quoted existing values without rejecting =="
+SB="$WORK/i11"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cat > "$APP/.env" <<'ENV'
+SECRETVAULT_MASTER_KEY='abc123'
+SECRETVAULT_SUPABASE_URL='https://old.example.com'
+SECRETVAULT_SUPABASE_SERVICE_KEY='old-service-key'
+SECRETVAULT_DATABASE_URL='postgresql://old%27user:pa%27ss%5c@db.old:6543/olddb?sslmode=require'
+SECRETVAULT_DATABASE_SSL='false'
+SECRETVAULT_PGRST_JWT_SECRET="old'jwtsecret"
+SECRETVAULT_UI_PASSWORD='oldadminpass'
+SECRETVAULT_ALLOWED_ORIGINS="https://old.example.com/with'quote"
+SECRETVAULT_EGRESS_ALLOWLIST=''
+SECRETVAULT_PUBLISH_HOST='127.0.0.1'
+ENV
+chmod 600 "$APP/.env"
+cp "$APP/.env" "$SB/original.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" 'y\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n' "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_eq "i11 exit 0 (Enter keeps decoded DB parts and quoted secrets)" "$rc" 0
+assert_contains "i11 db url preserved verbatim" "$APP/.env" "SECRETVAULT_DATABASE_URL='postgresql://old%27user:pa%27ss%5c@db.old:6543/olddb?sslmode=require'"
+assert_contains "i11 pgrst secret preserved verbatim" "$APP/.env" "SECRETVAULT_PGRST_JWT_SECRET=\"old'jwtsecret\""
+assert_contains "i11 allowed origins preserved verbatim" "$APP/.env" "SECRETVAULT_ALLOWED_ORIGINS=\"https://old.example.com/with'quote\""
+if cmp -s "$SB/original.env" "$APP/.env"; then pass "i11 .env untouched when Enter keeps everything"; else fail "i11 .env untouched when Enter keeps everything"; fi
+
+echo "== install: newly typed DB password with quote is URL-encoded, not rejected =="
+SB="$WORK/i12"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cat > "$APP/.env" <<'ENV'
+SECRETVAULT_MASTER_KEY='abc123'
+SECRETVAULT_SUPABASE_URL='https://old.example.com'
+SECRETVAULT_SUPABASE_SERVICE_KEY='old-service-key'
+SECRETVAULT_DATABASE_URL='postgresql://olduser:oldpass@db.old:6543/olddb'
+SECRETVAULT_DATABASE_SSL='false'
+SECRETVAULT_PGRST_JWT_SECRET='oldjwtsecret'
+SECRETVAULT_UI_PASSWORD='oldadminpass'
+SECRETVAULT_ALLOWED_ORIGINS='https://old.example.com'
+SECRETVAULT_EGRESS_ALLOWLIST=''
+SECRETVAULT_PUBLISH_HOST='127.0.0.1'
+ENV
+chmod 600 "$APP/.env"
+I12_ANS=$'y\n\n\n\n\n\n'
+I12_ANS+="new'pass"$'\n'
+I12_ANS+=$'\n\n\n\n\n\n\n\n\n\n\n\n'
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" "$I12_ANS" "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_eq "i12 exit 0 (typed DB password is encoded)" "$rc" 0
+assert_contains "i12 db url carries encoded password" "$APP/.env" "SECRETVAULT_DATABASE_URL='postgresql://olduser:new%27pass@db.old:6543/olddb'"
+assert_not_contains "i12 raw typed password not written" "$APP/.env" "new'pass"
+
 echo "== upgrade: --backup-dir canonicalized before inside-install check =="
 make_upgrade_sandbox v1
 ( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="" \
@@ -976,7 +1030,7 @@ assert_contains "f3 refusal explains why" "$HDIR/e9.log" "cannot be quoted for D
 assert_not_contains "f3 bad value not written" "$HDIR/e9.out" "bad'value"
 if sv_env_apply "$HDIR/e9.env" "$HDIR/e9.out" "K=bad\\" 2>/dev/null; then fail "f3 apply refuses trailing-backslash value"; else pass "f3 apply refuses trailing-backslash value"; fi
 
-echo "== review blocker 3 (prompt): installer refuses a single-quote password =="
+echo "== review blocker 3 (prompt): installer refuses a single-quote newly typed unencoded value =="
 SB="$WORK/f3"; APP="$SB/app"
 mkdir -p "$APP/bundled"
 cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
@@ -995,7 +1049,7 @@ SECRETVAULT_PUBLISH_HOST='127.0.0.1'
 ENV
 chmod 600 "$APP/.env"
 cp "$APP/.env" "$SB/original.env"
-F3_ANS=$'y\n\n\n\n\n\n'
+F3_ANS=$'y\n\n\n\n\n\n\n\n\n\n\n'
 F3_ANS+="bad'pass"$'\n'
 F3_ANS+=$'\n\n\n\n\n\n\n\n\n'
 ( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \

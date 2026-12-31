@@ -155,10 +155,13 @@ reject_unquotable_value() {
   esac
 }
 
-# Helper to read with default value (prints result to stdout, no eval)
+# Helper to read with default value (prints result to stdout, no eval).
+# Optional third arg "0" skips the unquotable check for values that are
+# URL-encoded before writing (DB user/password/name).
 prompt_with_default() {
   local prompt="$1"
   local default_val="$2"
+  local check_changed="${3:-1}"
   local input
   if [ -n "$default_val" ]; then
     read -rp "$(echo -e "${BOLD}${prompt}${RESET} [${YELLOW}${default_val}${RESET}]: ")" input < /dev/tty
@@ -166,15 +169,21 @@ prompt_with_default() {
     read -rp "$(echo -e "${BOLD}${prompt}${RESET}: ")" input < /dev/tty
   fi
   input="${input:-$default_val}"
-  reject_unquotable_value "$input"
+  # A kept (unchanged) value is never rejected: sv_env_apply leaves its
+  # .env line verbatim, so a quote already there stays as-is.
+  if [ "$check_changed" != "0" ] && [ "$input" != "$default_val" ]; then
+    reject_unquotable_value "$input"
+  fi
   echo "$input"
 }
 
 # Helper to read silent/hidden input (prints result to stdout, no eval).
 # Optional second arg is the existing value kept when the user presses Enter.
+# Optional third arg "0" skips the unquotable check (URL-encoded values).
 prompt_password() {
   local prompt="$1"
   local default_val="${2:-}"
+  local check_changed="${3:-1}"
   local input
   if [ -n "$default_val" ]; then
     read -srp "$(echo -e "${BOLD}${prompt}${RESET} [${YELLOW}keep current${RESET}]: ")" input < /dev/tty
@@ -187,7 +196,9 @@ prompt_password() {
   if [ -z "$input" ] && [ -n "$default_val" ]; then
     input="$default_val"
   fi
-  reject_unquotable_value "$input"
+  if [ "$check_changed" != "0" ] && [ "$input" != "$default_val" ]; then
+    reject_unquotable_value "$input"
+  fi
   echo "$input"
 }
 
@@ -664,9 +675,9 @@ case "$BACKEND_OPTION" in
         echo -e "${RED}Error: Port must be a number between 1 and 65535.${RESET}" >&2
         DB_PORT=$(prompt_with_default "PostgreSQL Port" "$DB_PORT_DEFAULT")
       done
-      DB_USER=$(prompt_with_default "PostgreSQL User" "$DB_USER_DEFAULT")
-      DB_PASS=$(prompt_password     "PostgreSQL Password" "$EXISTING_DB_PASS")
-      DB_NAME=$(prompt_with_default "PostgreSQL Database Name" "$DB_NAME_DEFAULT")
+      DB_USER=$(prompt_with_default "PostgreSQL User" "$DB_USER_DEFAULT" "0")
+      DB_PASS=$(prompt_password     "PostgreSQL Password" "$EXISTING_DB_PASS" "0")
+      DB_NAME=$(prompt_with_default "PostgreSQL Database Name" "$DB_NAME_DEFAULT" "0")
       DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
       while ! validate_boolean "$DB_SSL"; do
         echo -e "${RED}Error: Must be 'true' or 'false'.${RESET}" >&2
