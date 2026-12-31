@@ -142,6 +142,19 @@ main() {
     echo -e "${GREEN}✓ Integrity verified (sha256 ${actual:0:16}…).${RESET}"
   }
 
+# A value containing a single quote or ending in a backslash cannot be
+# written to .env in a form Docker Compose can parse (verified against
+# real docker compose), so refuse it at the prompt before anything is
+# written. Helpers run under $() callers with set -e, so exit 1 aborts.
+reject_unquotable_value() {
+  case "$1" in
+    *\'*|*\\)
+      echo -e "${RED}Error: values containing a single quote (') or ending in a backslash cannot be written to .env safely for Docker Compose. Choose a different value. Aborting; no configuration was changed.${RESET}" >&2
+      exit 1
+      ;;
+  esac
+}
+
 # Helper to read with default value (prints result to stdout, no eval)
 prompt_with_default() {
   local prompt="$1"
@@ -149,11 +162,12 @@ prompt_with_default() {
   local input
   if [ -n "$default_val" ]; then
     read -rp "$(echo -e "${BOLD}${prompt}${RESET} [${YELLOW}${default_val}${RESET}]: ")" input < /dev/tty
-    echo "${input:-$default_val}"
   else
     read -rp "$(echo -e "${BOLD}${prompt}${RESET}: ")" input < /dev/tty
-    echo "$input"
   fi
+  input="${input:-$default_val}"
+  reject_unquotable_value "$input"
+  echo "$input"
 }
 
 # Helper to read silent/hidden input (prints result to stdout, no eval).
@@ -173,6 +187,7 @@ prompt_password() {
   if [ -z "$input" ] && [ -n "$default_val" ]; then
     input="$default_val"
   fi
+  reject_unquotable_value "$input"
   echo "$input"
 }
 
@@ -425,6 +440,13 @@ load_deploy_common "$PWD" "$HELPER_REF" || {
 # 3. Check Existing Configuration (.env)
 # ------------------------------------------------------------------------------
 ENV_FILE=".env"
+# Same refusal as upgrade-server.sh: atomically renaming over a symlinked
+# .env would replace the link with a regular file (and stat would report
+# the link's 0777 mode). Refuse before reading or writing anything.
+if [ -L "$ENV_FILE" ]; then
+  echo -e "${RED}Error: .env must not be a symbolic link. Replace it with a regular file and re-run. Aborting; no configuration was changed.${RESET}" >&2
+  exit 1
+fi
 ENV_EXISTED=false
 PRESERVE_MASTER_KEY=""
 EXISTING_MASTER_KEY_FILE=""
@@ -619,11 +641,9 @@ case "$BACKEND_OPTION" in
     DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}"
     DB_SSL="false"
     echo -e "${GREEN}✓ Bundled credentials ready (existing values preserved, missing ones generated).${RESET}"
-    # SV-AUD-013: render the per-install authenticator password into an
-    # UNTRACKED copy of the bundled postgres init SQL. The tracked template
-    # keeps its placeholder so the checkout stays clean and
-    # upgrade-server.sh can fast-forward.
-    sv_render_bundled_init "$PWD" "$SV_AUTHENTICATOR_PASSWORD" || true
+    # SV-AUD-013: the init SQL render happens after .env is written, below:
+    # later prompts (egress confirmation, plaintext acknowledgement) can
+    # still abort, and an aborted run must write nothing.
     ;;
   2)
     echo -e "${CYAN}--- Step 3: PostgreSQL Database URL ---${RESET}"
@@ -1000,6 +1020,14 @@ ENV_TMP="$(mktemp ./.env.tmp.XXXXXX)"
 mv "$ENV_TMP" "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 echo -e "${GREEN}✓ .env file created with restricted permissions and safe encoding.${RESET}"
+fi
+
+# SV-AUD-013: render the per-install authenticator password into an
+# UNTRACKED copy of the bundled postgres init SQL (the tracked template
+# keeps its placeholder so the checkout stays clean). Only here, after
+# .env is written and every confirmation above has passed.
+if [ "$BUNDLED_MODE" = true ]; then
+  sv_render_bundled_init "$PWD" "$SV_AUTHENTICATOR_PASSWORD" || true
 fi
 
 # ------------------------------------------------------------------------------

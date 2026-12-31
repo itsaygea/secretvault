@@ -942,6 +942,95 @@ assert_ne "r4 empty-key checkout cancels non-zero" "$rc" 0
 assert_contains "r4 empty-key checkout not detected" "$SB/out.log" "No existing SecretVault install was detected"
 assert_not_contains "r4 empty-key checkout not offered" "$SB/out.log" "Existing SecretVault install(s) found"
 
+echo "== review blockers: symlinked .env refused by the installer =="
+SB="$WORK/f1"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$APP/bundled/postgres-init.sql"
+printf "SECRETVAULT_MASTER_KEY='abc123'\nSV_AUTHENTICATOR_PASSWORD='envpw123ABC'\n" > "$SB/target.env"
+chmod 600 "$SB/target.env"
+cp "$SB/target.env" "$SB/target.orig"
+ln -s "$SB/target.env" "$APP/.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" "n\n" "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_ne "f1 symlinked .env refused" "$rc" 0
+assert_contains "f1 refusal says symbolic link" "$SB/out.log" "must not be a symbolic link"
+if [ -L "$APP/.env" ]; then pass "f1 link left in place"; else fail "f1 link left in place"; fi
+if cmp -s "$SB/target.orig" "$SB/target.env"; then pass "f1 link target unchanged"; else fail "f1 link target unchanged"; fi
+assert_no_file "f1 nothing rendered" "$APP/bundled/postgres-init.rendered.sql"
+
+echo "== review blocker 2: one key rule for read, write, bundled detection =="
+printf "export POSTGRES_PASSWORD='exportpw'\n  PGRST_JWT_SECRET=indentedpw\n" > "$HDIR/e8.env"
+assert_eq "f2 reads export-prefixed key" "$(sv_env_value "$HDIR/e8.env" POSTGRES_PASSWORD)" "exportpw"
+assert_eq "f2 reads indented key" "$(sv_env_value "$HDIR/e8.env" PGRST_JWT_SECRET)" "indentedpw"
+if sv_env_is_bundled "$HDIR/e8.env"; then pass "f2 bundled detection shares the rule"; else fail "f2 bundled detection shares the rule"; fi
+sv_env_apply "$HDIR/e8.env" "$HDIR/e8.out" "POSTGRES_PASSWORD=exportpw" "PGRST_JWT_SECRET=indentedpw"
+assert_contains "f2 export line verbatim when unchanged" "$HDIR/e8.out" "export POSTGRES_PASSWORD='exportpw'"
+assert_contains "f2 indented line verbatim when unchanged" "$HDIR/e8.out" "  PGRST_JWT_SECRET=indentedpw"
+
+echo "== review blocker 3: unquotable values refused in sv_env_apply =="
+printf 'K=old\n' > "$HDIR/e9.env"
+if sv_env_apply "$HDIR/e9.env" "$HDIR/e9.out" "K=bad'value" 2>"$HDIR/e9.log"; then fail "f3 apply refuses single-quote value"; else pass "f3 apply refuses single-quote value"; fi
+assert_contains "f3 refusal explains why" "$HDIR/e9.log" "cannot be quoted for Docker Compose"
+assert_not_contains "f3 bad value not written" "$HDIR/e9.out" "bad'value"
+if sv_env_apply "$HDIR/e9.env" "$HDIR/e9.out" "K=bad\\" 2>/dev/null; then fail "f3 apply refuses trailing-backslash value"; else pass "f3 apply refuses trailing-backslash value"; fi
+
+echo "== review blocker 3 (prompt): installer refuses a single-quote password =="
+SB="$WORK/f3"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cat > "$APP/.env" <<'ENV'
+SECRETVAULT_MASTER_KEY='abc123'
+SECRETVAULT_SUPABASE_URL='https://old.example.com'
+SECRETVAULT_SUPABASE_SERVICE_KEY='old-service-key'
+SECRETVAULT_DATABASE_URL='postgresql://olduser:oldpass@db.old:6543/olddb?sslmode=require'
+SECRETVAULT_DATABASE_SSL='false'
+SECRETVAULT_PGRST_JWT_SECRET='oldjwtsecret'
+SECRETVAULT_UI_PASSWORD='oldadminpass'
+SECRETVAULT_ALLOWED_ORIGINS='https://old.example.com'
+SECRETVAULT_EGRESS_ALLOWLIST=''
+SECRETVAULT_PUBLISH_HOST='127.0.0.1'
+ENV
+chmod 600 "$APP/.env"
+cp "$APP/.env" "$SB/original.env"
+F3_ANS=$'y\n\n\n\n\n\n'
+F3_ANS+="bad'pass"$'\n'
+F3_ANS+=$'\n\n\n\n\n\n\n\n\n'
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" "$F3_ANS" "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_ne "f3 prompt refuses single-quote value" "$rc" 0
+assert_contains "f3 prompt refusal explains why" "$SB/out.log" "cannot be written to .env safely"
+if cmp -s "$SB/original.env" "$APP/.env"; then pass "f3 .env unchanged after prompt refusal"; else fail "f3 .env unchanged after prompt refusal"; fi
+
+echo "== review blocker 4: placeholder substitution is literal =="
+assert_eq "f4 literal replace keeps & and backslash" "$(sv_literal_replace 'PW __SV_AUTHENTICATOR_PASSWORD__ end' '__SV_AUTHENTICATOR_PASSWORD__' 'a&b\c')" 'PW a&b\c end'
+sv_render_bundled_init "$HDIR" 'a&b\c'
+assert_contains "f4 rendered password is literal" "$HDIR/bundled/postgres-init.rendered.sql" "a&b\c"
+assert_not_contains "f4 rendered has no placeholder" "$HDIR/bundled/postgres-init.rendered.sql" "__SV_AUTHENTICATOR_PASSWORD__"
+
+echo "== also: changing a multiline-valued key is refused =="
+printf 'SECRETVAULT_MASTER_KEY="abc\ndef"\nPORT=3004\n' > "$HDIR/e11.env"
+if sv_env_apply "$HDIR/e11.env" "$HDIR/e11.out" "SECRETVAULT_MASTER_KEY=newkey" 2>"$HDIR/e11.log"; then fail "f5 multiline change refused"; else pass "f5 multiline change refused"; fi
+assert_contains "f5 refusal says multiline" "$HDIR/e11.log" "multiline"
+assert_not_contains "f5 new key not written" "$HDIR/e11.out" "newkey"
+
+echo "== also: init SQL renders only after confirmation =="
+SB="$WORK/f6"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$APP/bundled/postgres-init.sql"
+printf "SECRETVAULT_MASTER_KEY='abc123'\nSECRETVAULT_UI_PASSWORD='adminpw1'\nPOSTGRES_PASSWORD='oldpgpw123'\nPGRST_JWT_SECRET='oldjwtsecret123'\nSV_AUTHENTICATOR_PASSWORD='oldauthpw123'\nSECRETVAULT_SUPABASE_SERVICE_KEY='stale'\nSECRETVAULT_DATABASE_URL='postgresql://secretvault:oldpgpw123@postgres:5432/secretvault'\n" > "$APP/.env"
+chmod 600 "$APP/.env"
+cp "$APP/.env" "$SB/original.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" 'y\n1\n\n\nn\n' "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_ne "f6 abort at egress confirmation exits non-zero" "$rc" 0
+assert_no_file "f6 nothing rendered before confirmation" "$APP/bundled/postgres-init.rendered.sql"
+if cmp -s "$SB/original.env" "$APP/.env"; then pass "f6 .env unchanged after abort"; else fail "f6 .env unchanged after abort"; fi
+
 echo ""
 echo "passed: $PASS_N  failed: $FAIL_N"
 [ "$FAIL_N" -eq 0 ]

@@ -546,7 +546,7 @@ heal_legacy_bundled_init() {
   if [ -z "$stamped" ] || [ "$stamped" = "__SV_AUTHENTICATOR_PASSWORD__" ]; then
     die "bundled/postgres-init.sql differs from HEAD without a stamped authenticator password; refusing to discard local changes — inspect, commit, or revert it manually, then re-run"
   fi
-  expected="${head_content//__SV_AUTHENTICATOR_PASSWORD__/$stamped}"
+  expected="$(sv_literal_replace "$head_content" "__SV_AUTHENTICATOR_PASSWORD__" "$stamped")"
   if [ "$expected" != "$work_content" ]; then
     die "bundled/postgres-init.sql has local changes beyond the legacy stamped authenticator password; refusing to discard them — inspect, commit, or revert it manually, then re-run"
   fi

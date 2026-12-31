@@ -7,19 +7,66 @@
 # Print the value of the last KEY= line of an env file, stripping one
 # matching pair of surrounding single/double quotes and a trailing CR.
 # Returns 1 when the file or key is absent. An empty value prints empty.
+# Key matching is the one rule shared by read/write/bundled/discovery:
+# optional leading whitespace, optional `export `, then KEY=.
 sv_env_value() {
-  local file="$1" key="$2" line="" value=""
+  local file="$1" key="$2" line="" value="" found=false
   [ -f "$file" ] || return 1
-  line="$(awk -v wanted="${key}=" 'index($0, wanted) == 1 { line = $0 } END { print line }' "$file")"
-  [ -n "$line" ] || return 1
-  value="${line#*=}"
-  value="${value%$'\r'}"
-  if [ "${#value}" -ge 2 ]; then
-    if [[ "$value" == \'*\' ]] || [[ "$value" == \"*\" ]]; then
-      value="${value:1:${#value}-2}"
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)= ]] && [ "${BASH_REMATCH[2]}" = "$key" ]; then
+      value="${line#*=}"
+      value="${value%$'\r'}"
+      if [ "${#value}" -ge 2 ]; then
+        if [[ "$value" == \'*\' ]] || [[ "$value" == \"*\" ]]; then
+          value="${value:1:${#value}-2}"
+        fi
+      fi
+      found=true
     fi
-  fi
+  done < "$file"
+  [ "$found" = true ] || return 1
   printf '%s' "$value"
+}
+
+# True when the last KEY= line's value opens a quote that never closes on
+# the same line (a multiline quoted value): rewriting that line alone
+# would orphan its continuation lines, so callers must refuse the change.
+sv_env_value_is_multiline() {
+  local file="$1" key="$2" line="" raw=""
+  [ -f "$file" ] || return 1
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)= ]] && [ "${BASH_REMATCH[2]}" = "$key" ]; then
+      raw="${line#*=}"
+      raw="${raw%$'\r'}"
+    fi
+  done < "$file"
+  case "$raw" in
+    \"*\")
+      if [ "${#raw}" -ge 2 ] && [ "${raw: -1}" = '"' ] && [ "${raw: -2:1}" != '\' ]; then return 1; fi
+      ;;
+    \'*\')
+      if [ "${#raw}" -ge 2 ] && [ "${raw: -1}" = "'" ]; then return 1; fi
+      ;;
+  esac
+  case "$raw" in
+    \"*|\'*) return 0 ;;
+  esac
+  return 1
+}
+
+# Literal replace of every $2 in $1 with $3, printed to stdout. Bash 5.2+
+# pattern substitution (${x//pat/$rep}) treats '&' and '\' in the
+# replacement specially, which corrupts passwords; this never interprets
+# either needle or replacement.
+sv_literal_replace() {
+  local hay="$1" needle="$2" repl="$3" out="" pre=""
+  [ -n "$needle" ] || { printf '%s' "$hay"; return 0; }
+  while [[ "$hay" == *"$needle"* ]]; do
+    pre="${hay%%"$needle"*}"
+    out+="$pre$repl"
+    hay="${hay#*"$needle"}"
+  done
+  printf '%s' "$out$hay"
 }
 
 # Quote a value for a single-quoted .env entry (same escaping the installer
@@ -30,8 +77,11 @@ sv_env_quote() {
   printf "'%s'" "$escaped"
 }
 
-# Print a file's mode (e.g. 600), GNU or BSD stat.
+# Print a file's mode (e.g. 600), GNU or BSD stat. A symlink is refused:
+# stat would report the link's own 0777 mode, which must never be copied
+# onto the regular file that replaces the link.
 sv_file_mode() {
+  [ ! -L "$1" ] || return 1
   stat -c %a -- "$1" 2>/dev/null || stat -f %Lp -- "$1"
 }
 
@@ -67,6 +117,16 @@ sv_env_apply() {
     if cur="$(sv_env_value "$file" "$key")"; then present=true; fi
     if [ "$present" = true ] && [ "$cur" = "$val" ]; then continue; fi
     if [ "$present" = false ] && [ -z "$val" ]; then continue; fi
+    if [ "$present" = true ] && sv_env_value_is_multiline "$file" "$key"; then
+      echo "sv_env_apply: refusing to change $key: its existing value is multiline; shorten it to one line in .env, then re-run." >&2
+      return 1
+    fi
+    case "$val" in
+      *\'*|*\\|*$'\n'*)
+        echo "sv_env_apply: refusing to write $key: values containing a single quote, ending in a backslash, or spanning lines cannot be quoted for Docker Compose; choose a different value." >&2
+        return 1
+        ;;
+    esac
     changed_keys+=("$key")
     changed_vals+=("$val")
   done
@@ -146,7 +206,7 @@ sv_render_bundled_init() {
     return 1
   fi
   content="$(cat "$dir/bundled/postgres-init.sql")"
-  content="${content//__SV_AUTHENTICATOR_PASSWORD__/$pw}"
+  content="$(sv_literal_replace "$content" "__SV_AUTHENTICATOR_PASSWORD__" "$pw")"
   printf '%s' "$content" > "$dir/bundled/postgres-init.rendered.sql"
   # 0644: the postgres container user must read the bind mount (0600 made
   # first boot fail with "Permission denied").
