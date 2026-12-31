@@ -16,6 +16,11 @@
 #   bash upgrade-server.sh
 #   bash upgrade-server.sh --yes --dir /opt/secretvault
 #   SECRETVAULT_UPDATE_REF=<40-char-commit> bash upgrade-server.sh --yes
+# One command against an older checkout (heals legacy installs in-place):
+#   curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/upgrade-server.sh \
+#     | bash -s -- --dir /opt/secretvault --yes
+# (Omit --yes to confirm at the terminal prompt; the release commit is
+# resolved first and the shared helper is fetched from that same commit.)
 #
 # Registry-image deployments are intentionally refused. Use the registry-image
 # procedure in docs/upgrade.md because an application commit cannot safely be
@@ -34,35 +39,57 @@ case "$SV_SCRIPT_PATH" in
     _sv_dir="$(cd -- "$(dirname -- "$SV_SCRIPT_PATH")" 2>/dev/null && pwd)" || _sv_dir=""
     if [ -n "${_sv_dir:-}" ]; then SV_SCRIPT_PATH="$_sv_dir/$(basename -- "$SV_SCRIPT_PATH")"; else SV_SCRIPT_PATH=""; fi
     ;;
-  *) SV_SCRIPT_PATH="" ;;
+  *)
+    if [ -n "$SV_SCRIPT_PATH" ] && [ -f "$PWD/$SV_SCRIPT_PATH" ]; then SV_SCRIPT_PATH="$PWD/$SV_SCRIPT_PATH"; else SV_SCRIPT_PATH=""; fi
+    ;;
 esac
 unset _sv_dir
 
 # Load scripts/deploy-common.sh, shared with install-server.sh. Lookup order:
-# next to this script, then the deployment checkout ($1), then a GitHub fetch
-# at ref ($2, default main) for curl|bash runs against an older checkout.
+# next to this script (file runs: same tree as the updater file), then the
+# deployment checkout ($1) only when provably at ref ($2) — its HEAD equals
+# ref, or it has no .git (tarball) — then a fetch at ref. Callers pass the
+# resolved release commit as ref, so a piped run against an old checkout
+# fetches the helper from the same commit it will apply, never a stale copy
+# and never mutable 'main' fetched separately. A failed or partial fetch
+# returns 1 before anything is sourced; callers die before changing files.
+# SECRETVAULT_RAW_BASE_URL overrides the raw-content base (mirrors/tests).
 # The helper reads .env by parsing, never eval or source .env.
 load_deploy_common() {
-  local checkout_dir="${1:-$PWD}" ref="${2:-main}" dir="" tmp=""
+  local checkout_dir="${1:-$PWD}" ref="${2:-main}" dir="" tmp="" head=""
+  local raw_base="${SECRETVAULT_RAW_BASE_URL:-https://raw.githubusercontent.com/itsaygea/secretvault}"
   if [ -n "$SV_SCRIPT_PATH" ]; then
     dir="$(dirname -- "$SV_SCRIPT_PATH")"
     if [ -f "$dir/scripts/deploy-common.sh" ]; then . "$dir/scripts/deploy-common.sh"; return 0; fi
   fi
-  if [ -f "$checkout_dir/scripts/deploy-common.sh" ]; then . "$checkout_dir/scripts/deploy-common.sh"; return 0; fi
-  case "$ref" in *[!A-Za-z0-9._/-]*|*..*|/*|-*) ref="main" ;; esac
+  if [ -f "$checkout_dir/scripts/deploy-common.sh" ]; then
+    head="$(git -C "$checkout_dir" rev-parse HEAD 2>/dev/null || true)"
+    if [ "$head" = "$ref" ] || [ -z "$head" ]; then . "$checkout_dir/scripts/deploy-common.sh"; return 0; fi
+  fi
+  case "$ref" in *[!A-Za-z0-9._/-]*|*..*|/*|-*) return 1 ;; esac
   command -v curl >/dev/null 2>&1 || return 1
   tmp="$(mktemp)" || return 1
-  curl -fsSL "https://raw.githubusercontent.com/itsaygea/secretvault/${ref}/scripts/deploy-common.sh" -o "$tmp" || { rm -f "$tmp"; return 1; }
+  curl -fsSL "${raw_base}/${ref}/scripts/deploy-common.sh" -o "$tmp" || { rm -f "$tmp"; return 1; }
+  if ! bash -n "$tmp" 2>/dev/null || [ ! -s "$tmp" ] || \
+     ! grep -q '^sv_env_value()' "$tmp" || ! grep -q '^sv_env_is_bundled()' "$tmp" || \
+     ! grep -q '^sv_render_bundled_init()' "$tmp"; then
+    echo "Error: fetched scripts/deploy-common.sh at ref '${ref}' is missing or incomplete; refusing to continue." >&2
+    rm -f "$tmp"
+    return 1
+  fi
   . "$tmp"
   rm -f "$tmp"
+  return 0
 }
 
 readonly UPDATE_REPOSITORY="itsaygea/secretvault"
 readonly UPDATE_REPOSITORY_URL="https://github.com/${UPDATE_REPOSITORY}.git"
-readonly UPDATE_API_URL="https://api.github.com/repos/${UPDATE_REPOSITORY}/commits/main"
+UPDATE_API_URL="${SECRETVAULT_UPDATE_API_URL:-https://api.github.com/repos/${UPDATE_REPOSITORY}/commits/main}"
 readonly COMMIT_SHA_RE='^[0-9a-fA-F]{40}$'
 
 APP_DIR="${SECRETVAULT_SERVER_DIR:-${SECRETVAULT_DEPLOY_DIR:-$PWD}}"
+DIR_EXPLICIT=false
+if [ -n "${SECRETVAULT_SERVER_DIR:-}${SECRETVAULT_DEPLOY_DIR:-}" ]; then DIR_EXPLICIT=true; fi
 RELEASE_REF="${SECRETVAULT_UPDATE_REF:-${SECRETVAULT_RELEASE_TAG:-}}"
 BACKUP_ROOT="${SECRETVAULT_BACKUP_DIR:-}"
 COMPOSE_MODE="${SECRETVAULT_COMPOSE_MODE:-auto}"
@@ -121,9 +148,12 @@ Environment:
   SECRETVAULT_UPDATE_REF       Exact 40-character commit SHA
   SECRETVAULT_COMPOSE_MODE     auto, external, bundled, caddy, bundled-caddy, or dist
   SECRETVAULT_BACKUP_DIR       Backup root override
+  SECRETVAULT_RAW_BASE_URL     Raw-content base for the helper fetch (mirrors)
 
 The updater requires a Git checkout and never prints .env or database values.
 Registry-image deployments must use the registry upgrade procedure instead.
+Run with no --dir at a terminal (e.g. curl … | bash) to pick the install
+interactively; unattended runs pass --dir and --yes.
 USAGE
 }
 
@@ -133,6 +163,7 @@ parse_args() {
       --dir)
         [ "$#" -ge 2 ] || die "--dir requires a path"
         APP_DIR="$2"
+        DIR_EXPLICIT=true
         shift 2
         ;;
       --ref)
@@ -198,6 +229,81 @@ validate_app_dir() {
   esac
 }
 
+# --- interactive install discovery (plain `curl … | bash`, no --dir) -------
+# Reads only /dev/tty; never writes. Candidates: current directory, the
+# working dir of the running secretvault-mcp/postgres containers (Compose
+# labels), then common install locations. A candidate must hold both
+# docker-compose.yml and .env. Never guesses between several installs: a
+# default is offered only for the current directory or a sole candidate.
+
+tty_available() { (exec < /dev/tty) 2>/dev/null; }
+
+discover_candidates() {
+  CANDIDATES=()
+  local d="" known=""
+  _add_candidate() {
+    d="$1"
+    [ -n "$d" ] && [ -f "$d/docker-compose.yml" ] && [ -f "$d/.env" ] || return 0
+    for known in "${CANDIDATES[@]:-}"; do [ "$known" = "$d" ] && return 0; done
+    CANDIDATES+=("$d")
+  }
+  _add_candidate "$PWD"
+  _add_candidate "$PWD/secretvault"
+  if command -v docker >/dev/null 2>&1; then
+    for _c in secretvault-mcp secretvault-postgres; do
+      d="$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "$_c" 2>/dev/null || true)"
+      _add_candidate "$d"
+    done
+  fi
+  _add_candidate "/opt/secretvault"
+  _add_candidate "/srv/secretvault"
+  [ -n "${HOME:-}" ] && _add_candidate "$HOME/secretvault"
+}
+
+pick_interactive_dir() {
+  local notice_line="" default_idx="" answer="" i=1
+  notice "SecretVault server updater"
+  discover_candidates
+  if [ "${#CANDIDATES[@]}" -eq 0 ]; then
+    echo "No existing SecretVault install was detected (looked in the current directory, running containers, and common locations)."
+    read -r -p "Enter the path to your SecretVault install (or q to quit): " answer < /dev/tty || die "update cancelled; nothing was changed"
+    case "$answer" in ""|q|Q) die "update cancelled; nothing was changed" ;; esac
+    APP_DIR="$answer"
+    return 0
+  fi
+  echo "Existing SecretVault install(s) found:"
+  for d in "${CANDIDATES[@]}"; do
+    local mode="external PostgreSQL" cur=""
+    sv_env_is_bundled "$d/.env" && mode="bundled PostgreSQL"
+    cur="$(git -C "$d" rev-parse --short HEAD 2>/dev/null || echo 'not a git checkout')"
+    printf '  %s) %s\n     database: %s | current: %s\n' "$i" "$d" "$mode" "$cur"
+    i=$((i + 1))
+  done
+  echo "     target release: ${RELEASE_REF:0:12}…"
+  if [ "${CANDIDATES[0]}" = "$PWD" ] || [ "${#CANDIDATES[@]}" -eq 1 ]; then default_idx=1; fi
+  while true; do
+    if [ -n "$default_idx" ]; then
+      read -r -p "Select an install [1-${#CANDIDATES[@]}] (default $default_idx), type a path, or q to quit: " answer < /dev/tty || die "update cancelled; nothing was changed"
+    else
+      read -r -p "Select an install [1-${#CANDIDATES[@]}], type a path, or q to quit: " answer < /dev/tty || die "update cancelled; nothing was changed"
+    fi
+    case "$answer" in
+      q|Q) die "update cancelled; nothing was changed" ;;
+      "")
+        [ -n "$default_idx" ] || { echo "Please pick a number or type a path — several installs exist, so nothing is preselected."; continue; }
+        APP_DIR="${CANDIDATES[$((default_idx - 1))]}"; return 0 ;;
+      *[!0-9]*)
+        case "$answer" in */*) APP_DIR="$answer"; return 0 ;; esac
+        echo "Please enter a number from the list, a path, or q." ;;
+      *)
+        if [ "$answer" -ge 1 ] && [ "$answer" -le "${#CANDIDATES[@]}" ]; then
+          APP_DIR="${CANDIDATES[$((answer - 1))]}"; return 0
+        fi
+        echo "Please enter a number between 1 and ${#CANDIDATES[@]}, a path, or q." ;;
+    esac
+  done
+}
+
 validate_commit() {
   [[ "$1" =~ $COMMIT_SHA_RE ]]
 }
@@ -205,8 +311,9 @@ validate_commit() {
 resolve_release_ref() {
   if [ -z "$RELEASE_REF" ]; then
     require_command curl
-    local payload=""
-    payload="$(curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+    local payload="" proto='=https'
+    case "$UPDATE_API_URL" in https://*) ;; *) proto='=http' ;; esac
+    payload="$(curl --fail --silent --show-error --location --proto "$proto" --tlsv1.2 \
       --max-time 30 -H 'Accept: application/vnd.github+json' \
       -H 'User-Agent: secretvault-server-updater' "$UPDATE_API_URL")"
     RELEASE_REF="$(printf '%s' "$payload" \
@@ -417,9 +524,10 @@ confirm_plan() {
   [ "$DRY_RUN" = true ] && return 0
   [ "$ASSUME_YES" = true ] && return 0
 
-  if [ -e /dev/tty ]; then
+  if (exec < /dev/tty) 2>/dev/null; then
     local answer=""
-    read -r -p "Continue after creating the backup? [y/N] " answer < /dev/tty
+    read -r -p "Continue after creating the backup? [y/N] " answer < /dev/tty || \
+      die "non-interactive update requires --yes"
     [[ "$answer" =~ ^[Yy]$ ]] || die "update cancelled"
   else
     die "non-interactive update requires --yes"
@@ -674,6 +782,10 @@ cleanup() {
 }
 
 main() {
+  # NOTE: never `exec < /dev/tty` here. Under `curl | bash -s`, stdin is the
+  # script pipe and bash may not have buffered it all yet; replacing fd 0
+  # would discard/hang on the unread remainder. The picker and the
+  # confirmation prompt read /dev/tty explicitly instead.
   parse_args "$@"
   trap cleanup EXIT
 
@@ -685,17 +797,30 @@ main() {
   require_command tar
   require_command tr
 
+  # No directory, no --yes, no terminal: there is nobody to ask, so fail
+  # clearly before any fetch or file change.
+  if [ "$DIR_EXPLICIT" = false ] && [ "$ASSUME_YES" = false ] && [ "$DRY_RUN" = false ] && ! tty_available; then
+    die "no deployment directory given and no terminal available; re-run with --dir <path> --yes"
+  fi
+  # Resolve first (no helper needed): the release commit is pinned before the
+  # helper is loaded, so a piped run fetches the helper from that exact commit.
+  resolve_release_ref
+  # Shared helpers (bundled detection, .env reads, init-SQL render). On any
+  # fetch failure this dies here, before lock, backup, or checkout changes.
+  # Loaded before discovery so the picker can report each install's mode.
+  load_deploy_common "$PWD" "$RELEASE_REF" || \
+    die "could not load scripts/deploy-common.sh at release ${RELEASE_REF:0:12}…; no changes were made"
+  # Plain interactive run (no --dir, terminal present): show what was found
+  # and let the user confirm, pick another install, or type a path. Scripted
+  # runs pass --dir (and --yes unattended) and skip this entirely.
+  if [ "$DIR_EXPLICIT" = false ] && [ "$ASSUME_YES" = false ] && tty_available; then
+    pick_interactive_dir
+  fi
   validate_app_dir
-  # Shared helpers (bundled detection, .env reads, init-SQL render). Loaded
-  # after APP_DIR is known so a curl|bash run can find the helper in the
-  # deployment checkout, falling back to a GitHub fetch at the pinned ref.
-  load_deploy_common "$APP_DIR" "${RELEASE_REF:-main}" || \
-    die "could not load scripts/deploy-common.sh (no checkout copy and GitHub fetch failed)"
   select_compose_binary
   detect_compose_mode
   check_backup_tools
   check_git_state
-  resolve_release_ref
 
   local current_commit=""
   current_commit="$(git -C "$APP_DIR" rev-parse HEAD)"

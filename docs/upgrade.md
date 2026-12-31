@@ -90,8 +90,8 @@ already at the requested release, the updater re-applies it without taking a
 backup, and its failure message says so instead of pointing at a backup
 directory that was never created.
 
-For an older checkout that does not yet contain the updater, fetch the script
-from the repository and run it in dry-run mode first:
+For an older checkout that does not yet contain the updater, the piped form
+below works directly against it. Preview first with `--dry-run` if you like:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/upgrade-server.sh \
@@ -100,6 +100,41 @@ curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/upgrade-s
 
 For a fully pinned bootstrap, replace `main` in that URL with a verified
 40-character commit and pass the same commit with `--ref <commit>`.
+
+### One command for older checkouts (heal + upgrade)
+
+An old bundled install — including one whose tracked
+`bundled/postgres-init.sql` was stamped in place by a pre-render installer —
+is fixed by the updater alone; there is no separate manual heal step.
+
+Interactive (recommended at a terminal) — no arguments needed. The updater
+detects existing installs (current directory, the running containers'
+Compose labels, and common locations such as `/opt/secretvault`), shows each
+folder with its database mode and current commit next to the target release,
+and asks you to confirm the preselected install, pick another by number, or
+type a path — then confirms the plan before changing anything:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/upgrade-server.sh | bash
+```
+
+Unattended (scripts, CI, AI assistants) — the same heal + upgrade in one
+command with an explicit directory:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/upgrade-server.sh \
+  | bash -s -- --dir /opt/secretvault --yes
+```
+
+Either way the updater resolves the newest `main` commit first and fetches
+its shared helpers from that exact commit, backs everything up, preserves
+the stamped authenticator password (into `.env` when missing), restores the
+tracked template, renders the untracked init SQL, fast-forwards, and runs
+bundled migrations explicitly. If the helper fetch fails or is incomplete,
+the run stops with a clear error and changes nothing. The existing flags
+(`--dir`, `--yes`, `--dry-run`, `--ref`) keep working as shown; prompts are
+read from `/dev/tty` even though the script arrives on stdin, and with no
+terminal and no `--yes` the updater exits clearly without changing anything.
 
 Registry-image deployments are intentionally not handled by this source updater;
 use the registry-image procedure below so the image digest remains explicit.

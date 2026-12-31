@@ -28,35 +28,51 @@ case "$SV_SCRIPT_PATH" in
     _sv_dir="$(cd -- "$(dirname -- "$SV_SCRIPT_PATH")" 2>/dev/null && pwd)" || _sv_dir=""
     if [ -n "${_sv_dir:-}" ]; then SV_SCRIPT_PATH="$_sv_dir/$(basename -- "$SV_SCRIPT_PATH")"; else SV_SCRIPT_PATH=""; fi
     ;;
-  *) SV_SCRIPT_PATH="" ;;
+  *)
+    if [ -n "$SV_SCRIPT_PATH" ] && [ -f "$PWD/$SV_SCRIPT_PATH" ]; then SV_SCRIPT_PATH="$PWD/$SV_SCRIPT_PATH"; else SV_SCRIPT_PATH=""; fi
+    ;;
 esac
 unset _sv_dir
 
 # Load scripts/deploy-common.sh, shared with upgrade-server.sh. Lookup order:
-# next to this script, then the checkout dir ($1), then a GitHub fetch at ref
-# ($2, default main) for curl|bash runs against a checkout predating the helper.
+# next to this script (file runs: same tree as the installer file), then the
+# checkout dir ($1) only when provably at ref ($2) — its HEAD equals ref, or
+# it has no .git (tarball) — then a fetch at ref. Callers pass the checkout's
+# actual commit (or the pinned release ref), so helper and installer agree.
+# A failed or partial fetch returns 1 before anything is sourced.
+# SECRETVAULT_RAW_BASE_URL overrides the raw-content base (mirrors/tests).
 load_deploy_common() {
-  local checkout_dir="${1:-$PWD}" ref="${2:-main}" dir="" tmp=""
+  local checkout_dir="${1:-$PWD}" ref="${2:-main}" dir="" tmp="" head=""
+  local raw_base="${SECRETVAULT_RAW_BASE_URL:-https://raw.githubusercontent.com/itsaygea/secretvault}"
   if [ -n "$SV_SCRIPT_PATH" ]; then
     dir="$(dirname -- "$SV_SCRIPT_PATH")"
     if [ -f "$dir/scripts/deploy-common.sh" ]; then . "$dir/scripts/deploy-common.sh"; return 0; fi
   fi
-  if [ -f "$checkout_dir/scripts/deploy-common.sh" ]; then . "$checkout_dir/scripts/deploy-common.sh"; return 0; fi
-  case "$ref" in *[!A-Za-z0-9._/-]*|*..*|/*|-*) ref="main" ;; esac
+  if [ -f "$checkout_dir/scripts/deploy-common.sh" ]; then
+    head="$(git -C "$checkout_dir" rev-parse HEAD 2>/dev/null || true)"
+    if [ "$head" = "$ref" ] || [ -z "$head" ]; then . "$checkout_dir/scripts/deploy-common.sh"; return 0; fi
+  fi
+  case "$ref" in *[!A-Za-z0-9._/-]*|*..*|/*|-*) return 1 ;; esac
   command -v curl >/dev/null 2>&1 || return 1
   tmp="$(mktemp)" || return 1
-  curl -fsSL "https://raw.githubusercontent.com/itsaygea/secretvault/${ref}/scripts/deploy-common.sh" -o "$tmp" || { rm -f "$tmp"; return 1; }
+  curl -fsSL "${raw_base}/${ref}/scripts/deploy-common.sh" -o "$tmp" || { rm -f "$tmp"; return 1; }
+  if ! bash -n "$tmp" 2>/dev/null || [ ! -s "$tmp" ] || \
+     ! grep -q '^sv_env_value()' "$tmp" || ! grep -q '^sv_env_is_bundled()' "$tmp" || \
+     ! grep -q '^sv_render_bundled_init()' "$tmp"; then
+    echo -e "${RED}Error: fetched scripts/deploy-common.sh at ref '${ref}' is missing or incomplete; refusing to continue.${RESET}" >&2
+    rm -f "$tmp"
+    return 1
+  fi
   . "$tmp"
   rm -f "$tmp"
+  return 0
 }
 
 main() {
-  # Attach stdin to TTY if available (required for curl | bash execution)
-  if [ -t 0 ]; then
-    : # Already running in TTY
-  elif [ -e /dev/tty ]; then
-    exec < /dev/tty 2>/dev/null || true
-  fi
+  # NOTE: never `exec < /dev/tty` here. Under `curl | bash`, stdin is the
+  # script pipe and bash may not have buffered it all yet; replacing fd 0
+  # would discard/hang on the unread remainder. Every prompt below reads
+  # /dev/tty explicitly instead, which is safe in both invocation forms.
 
   # ANSI Color Definitions
   BOLD="\033[1m"
@@ -301,10 +317,17 @@ if [ ! -f "docker-compose.yml" ]; then
 fi
 
 # Shared deploy helpers (bundled detection, .env reads, init-SQL render), also
-# used by upgrade-server.sh. Loaded here, after the clone/cd above, so a
-# curl|bash run finds the helper in the fresh checkout first.
-load_deploy_common "$PWD" "$RELEASE_REF" || {
-  echo -e "${RED}Error: could not load scripts/deploy-common.sh (no checkout copy and GitHub fetch failed). Aborting.${RESET}" >&2
+# used by upgrade-server.sh. Loaded here, after the clone/cd above. The fetch
+# ref is the checkout's actual commit when it has .git, so a piped installer
+# and its helper come from the same commit; a failed/partial fetch aborts
+# before any configuration is written.
+HELPER_REF="$RELEASE_REF"
+if [ -d .git ]; then
+  _helper_head="$(git -C "$PWD" rev-parse HEAD 2>/dev/null || true)"
+  [ -n "$_helper_head" ] && HELPER_REF="$_helper_head"
+fi
+load_deploy_common "$PWD" "$HELPER_REF" || {
+  echo -e "${RED}Error: could not load scripts/deploy-common.sh at ref '${HELPER_REF}' (fetch failed or incomplete). Aborting; no configuration was changed.${RESET}" >&2
   exit 1
 }
 

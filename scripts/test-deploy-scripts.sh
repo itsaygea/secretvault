@@ -8,7 +8,7 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 REAL_GIT="$(command -v git)"
-for c in python3 flock mktemp timeout; do
+for c in python3 flock mktemp timeout setsid; do
   command -v "$c" >/dev/null 2>&1 || { echo "missing required command: $c" >&2; exit 2; }
 done
 
@@ -49,7 +49,27 @@ exit 0
 EOF
 cat > "$STUB_BIN/curl" <<'EOF'
 #!/usr/bin/env bash
-echo '{"status":"ok"}'
+# Logs every invocation; serves release-API + helper fetches from env
+# fixtures (modes: ok|fail|partial); anything else answers ok.
+printf '%s\n' "$*" >> "${CURL_STUB_LOG:-/dev/null}"
+_out=""; _url=""; _prev=""
+for _a in "$@"; do
+  [ "$_prev" = "-o" ] && _out="$_a"
+  case "$_a" in http*://*) _url="$_a" ;; esac
+  _prev="$_a"
+done
+case "$_url" in
+  *api.github.com*|*/api/main*)
+    if [ -n "${CURL_STUB_API_SHA:-}" ]; then printf '{"sha":"%s"}\n' "$CURL_STUB_API_SHA"; else echo '{"status":"ok"}'; fi ;;
+  *scripts/deploy-common.sh*)
+    if [ "${CURL_STUB_HELPER_MODE:-ok}" = "fail" ]; then exit 22; fi
+    if [ "${CURL_STUB_HELPER_MODE:-ok}" = "partial" ]; then
+      printf '# truncated helper\nsv_env_value() { printf "x"; }\n' > "${_out:-/dev/stdout}"
+    elif [ -n "${_out:-}" ] && [ -n "${SV_DEPLOY_COMMON:-}" ]; then cp "$SV_DEPLOY_COMMON" "$_out"
+    elif [ -n "${REAL_HELPER:-}" ]; then cat "$REAL_HELPER" > "${_out:-/dev/stdout}"
+    fi ;;
+  *) echo '{"status":"ok"}' ;;
+esac
 exit 0
 EOF
 cat > "$STUB_BIN/git" <<'EOF'
@@ -144,9 +164,22 @@ stamp_template() { sed -i "s/__SV_AUTHENTICATOR_PASSWORD__/$STAMPED_PW/" "$APP/b
 
 run_upgrade() {
   ( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="${TEST_REMOTE:-}" \
+      REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
+      CURL_STUB_HELPER_MODE="${CURL_STUB_HELPER_MODE:-ok}" CURL_STUB_API_SHA="${CURL_STUB_API_SHA:-}" \
       SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
       timeout 60 bash "$REPO_ROOT/upgrade-server.sh" --dir "$APP" --backup-dir "$BKP" "$@" \
       > "$SB/out.log" 2>&1 )
+}
+
+# Piped form (curl | bash -s): stdin is the script itself, so no sibling
+# helper exists and the /dev/tty confirmation path is the only prompt route.
+run_upgrade_piped() {
+  ( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="${TEST_REMOTE:-}" \
+      REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
+      CURL_STUB_HELPER_MODE="${CURL_STUB_HELPER_MODE:-ok}" CURL_STUB_API_SHA="${CURL_STUB_API_SHA:-}" \
+      SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+      timeout 60 bash -s -- --dir "$APP" --backup-dir "$BKP" "$@" \
+      < "$REPO_ROOT/upgrade-server.sh" > "$SB/out.log" 2>&1 )
 }
 
 assert_untouched() { # desc-prefix: tracked still stamped, .env has no SV pw, no rendered
@@ -367,6 +400,169 @@ printf "SECRETVAULT_MASTER_KEY='abc123'\nPOSTGRES_PASSWORD=\nPGRST_JWT_SECRET=\n
 assert_eq "s10 exit 0" "$rc" 0
 assert_contains "s10 external detected" "$SB/out.log" "external PostgreSQL"
 assert_no_file "s10 no rendered file" "$APP/bundled/postgres-init.rendered.sql"
+
+echo "== upgrade: piped (curl|bash -s) one-command heal+upgrade, helper fetched =="
+make_upgrade_sandbox s11; stamp_template
+( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="" \
+    SV_DEPLOY_COMMON="$REPO_ROOT/scripts/deploy-common.sh" \
+    DOCKER_STUB_LOG="$SB/docker.log" \
+    timeout 60 bash -s -- --dir "$APP" --backup-dir "$BKP" --ref "$HEAD_SHA" --yes \
+    < "$REPO_ROOT/upgrade-server.sh" > "$SB/out.log" 2>&1 ); rc=$?
+assert_eq "s11 exit 0" "$rc" 0
+assert_contains "s11 template restored" "$APP/bundled/postgres-init.sql" "__SV_AUTHENTICATOR_PASSWORD__"
+assert_contains "s11 password persisted to .env" "$APP/.env" "SV_AUTHENTICATOR_PASSWORD='$STAMPED_PW'"
+assert_contains "s11 rendered carries password" "$APP/bundled/postgres-init.rendered.sql" "$STAMPED_PW"
+assert_contains "s11 explicit migrate ran" "$SB/out.log" "bundled migrations applied (migrate one-shot)"
+
+echo "== piped upgrade: helper fetched at resolved release commit, stale checkout helper ignored =="
+make_upgrade_sandbox p1
+"$REAL_GIT" -C "$APP" clone -q --bare "$APP" "$SB/remote.git"
+printf '# Release 2\n' >> "$APP/README.md"
+"$REAL_GIT" -C "$APP" add README.md
+"$REAL_GIT" -C "$APP" commit -qm release2
+RELEASE2_SHA="$("$REAL_GIT" -C "$APP" rev-parse HEAD)"
+"$REAL_GIT" -C "$APP" push -q "$SB/remote.git" main
+"$REAL_GIT" -C "$APP" reset -q --hard "$HEAD_SHA"
+stamp_template
+mkdir -p "$APP/scripts"
+printf "sv_env_value() { printf 'wrong'; }\nsv_env_is_bundled() { return 1; }\nsv_stamped_authenticator_password() { printf 'wrongpw'; }\nsv_authenticator_password() { printf 'wrongpw'; }\nsv_render_bundled_init() { return 1; }\n" > "$APP/scripts/deploy-common.sh"
+TEST_REMOTE="$SB/remote.git" CURL_STUB_API_SHA="$RELEASE2_SHA" run_upgrade_piped --yes; rc=$?
+assert_eq "p1 exit 0" "$rc" 0
+assert_contains "p1 helper fetched at resolved release" "$SB/curl.log" "/$RELEASE2_SHA/scripts/deploy-common.sh"
+assert_not_contains "p1 helper never fetched from main" "$SB/curl.log" "/main/scripts/deploy-common.sh"
+assert_eq "p1 HEAD advanced to release" "$("$REAL_GIT" -C "$APP" rev-parse HEAD)" "$RELEASE2_SHA"
+assert_contains "p1 password persisted (fetched helper, not stale)" "$APP/.env" "SV_AUTHENTICATOR_PASSWORD='$STAMPED_PW'"
+assert_contains "p1 rendered carries password" "$APP/bundled/postgres-init.rendered.sql" "$STAMPED_PW"
+
+echo "== piped upgrade: helper fetch failure changes nothing =="
+make_upgrade_sandbox p2; stamp_template
+CURL_STUB_HELPER_MODE=fail run_upgrade_piped --ref "$HEAD_SHA" --yes; rc=$?
+assert_ne "p2 exit non-zero" "$rc" 0
+assert_contains "p2 says why" "$SB/out.log" "could not load scripts/deploy-common.sh"
+assert_untouched p2
+
+echo "== piped upgrade: partial helper fetch changes nothing =="
+make_upgrade_sandbox p3; stamp_template
+CURL_STUB_HELPER_MODE=partial run_upgrade_piped --ref "$HEAD_SHA" --yes; rc=$?
+assert_ne "p3 exit non-zero" "$rc" 0
+assert_contains "p3 says incomplete" "$SB/out.log" "incomplete"
+assert_untouched p3
+
+echo "== piped upgrade: confirmation accepted via /dev/tty =="
+make_upgrade_sandbox p4; stamp_template
+( PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" DOCKER_STUB_LOG="$SB/docker.log" \
+    REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
+    pty_run "$SB" "y\n" "$SB/out.log" env PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="" \
+      REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
+      SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+      bash -c 'cat "$1" | bash -s -- --dir "$2" --backup-dir "$3" --ref "$4"' \
+      _ "$REPO_ROOT/upgrade-server.sh" "$APP" "$BKP" "$HEAD_SHA" ); rc=$?
+assert_eq "p4 exit 0" "$rc" 0
+assert_contains "p4 template restored" "$APP/bundled/postgres-init.sql" "__SV_AUTHENTICATOR_PASSWORD__"
+
+# Interactive discovery helpers: a second nested install under the first.
+make_nested_install() {
+  local dir="$1"
+  mkdir -p "$dir/bundled"
+  cp "$REPO_ROOT/bundled/postgres-init.sql" "$dir/bundled/postgres-init.sql"
+  cp "$REPO_ROOT/docker-compose.yml" "$dir/docker-compose.yml"
+  cp "$REPO_ROOT/docker-compose.bundled.yml" "$dir/docker-compose.bundled.yml"
+  printf 'POSTGRES_PASSWORD=testpgpw\nPGRST_JWT_SECRET=testjwt\nSECRETVAULT_MASTER_KEY=deadbeef\n' > "$dir/.env"
+  chmod 600 "$dir/.env"
+  "$REAL_GIT" -C "$dir" init -q -b main
+  "$REAL_GIT" -C "$dir" config user.email test@example.invalid
+  "$REAL_GIT" -C "$dir" config user.name Sandbox
+  "$REAL_GIT" -C "$dir" add bundled/postgres-init.sql docker-compose.yml docker-compose.bundled.yml
+  "$REAL_GIT" -C "$dir" commit -qm nested
+  NESTED_SHA="$("$REAL_GIT" -C "$dir" rev-parse HEAD)"
+  sed -i "s/__SV_AUTHENTICATOR_PASSWORD__/$STAMPED_PW/" "$dir/bundled/postgres-init.sql"
+}
+pty_piped_plain() { # cwd answer logfile; PTY_API_SHA overrides the release
+  local cwd="$1" answer="$2" log="$3"
+  mkdir -p "$SB/home"
+  ( PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" DOCKER_STUB_LOG="$SB/docker.log" \
+      REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
+      CURL_STUB_API_SHA="${PTY_API_SHA:-$HEAD_SHA}" HOME="$SB/home" \
+      pty_run "$cwd" "$answer" "$log" env PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="" \
+        REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
+        CURL_STUB_API_SHA="${PTY_API_SHA:-$HEAD_SHA}" HOME="$SB/home" SECRETVAULT_COMPOSE_MODE=bundled \
+        DOCKER_STUB_LOG="$SB/docker.log" \
+        bash -c 'cat "$1" | bash -s' _ "$REPO_ROOT/upgrade-server.sh" )
+}
+
+echo "== interactive: plain piped run in an install dir preselects it, shows mode+target =="
+make_upgrade_sandbox x1; stamp_template
+pty_piped_plain "$APP" "\ny\n" "$SB/out.log"; rc=$?
+assert_eq "x1 exit 0" "$rc" 0
+assert_contains "x1 screen lists install" "$SB/out.log" "Existing SecretVault install"
+assert_contains "x1 screen shows bundled mode" "$SB/out.log" "bundled PostgreSQL"
+assert_contains "x1 screen shows target release" "$SB/out.log" "target release:"
+assert_contains "x1 template restored" "$APP/bundled/postgres-init.sql" "__SV_AUTHENTICATOR_PASSWORD__"
+
+echo "== interactive: picking #2 upgrades that install only =="
+make_upgrade_sandbox x2; stamp_template
+make_nested_install "$APP/secretvault"
+PTY_API_SHA="$NESTED_SHA" pty_piped_plain "$APP" "2\ny\n" "$SB/out.log"; rc=$?
+assert_eq "x2 exit 0" "$rc" 0
+assert_contains "x2 nested template restored" "$APP/secretvault/bundled/postgres-init.sql" "__SV_AUTHENTICATOR_PASSWORD__"
+assert_contains "x2 outer install untouched (still stamped)" "$APP/bundled/postgres-init.sql" "$STAMPED_PW"
+
+echo "== interactive: no candidate detected, typed path is used =="
+make_upgrade_sandbox x3; stamp_template
+pty_piped_plain "$SB" "$APP\ny\n" "$SB/out.log"; rc=$?
+assert_eq "x3 exit 0" "$rc" 0
+assert_contains "x3 screen reports none detected" "$SB/out.log" "No existing SecretVault install was detected"
+assert_contains "x3 typed-path install healed" "$APP/bundled/postgres-init.sql" "__SV_AUTHENTICATOR_PASSWORD__"
+
+echo "== interactive: q at the picker changes nothing =="
+make_upgrade_sandbox x4; stamp_template
+pty_piped_plain "$APP" "q\n" "$SB/out.log"; rc=$?
+assert_ne "x4 exit non-zero" "$rc" 0
+assert_untouched x4
+
+echo "== interactive: plain piped run with no tty and no --yes exits clearly =="
+make_upgrade_sandbox x5; stamp_template
+( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="" \
+    REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
+    CURL_STUB_API_SHA="$HEAD_SHA" HOME="$SB/home" SECRETVAULT_COMPOSE_MODE=bundled \
+    DOCKER_STUB_LOG="$SB/docker.log" \
+    timeout 30 setsid --wait bash -s < "$REPO_ROOT/upgrade-server.sh" > "$SB/out.log" 2>&1 ); rc=$?
+assert_ne "x5 exit non-zero" "$rc" 0
+assert_contains "x5 says re-run with --dir --yes" "$SB/out.log" "--dir <path> --yes"
+assert_untouched x5
+
+echo "== install: piped fetches helper and renders on existing-.env fast path =="
+SB="$WORK/i7"; APP="$SB/app"
+mkdir -p "$APP/bundled" "$SB/home"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$APP/bundled/postgres-init.sql"
+sed -i "s/__SV_AUTHENTICATOR_PASSWORD__/$STAMPED_PW/" "$APP/bundled/postgres-init.sql"
+printf "SECRETVAULT_MASTER_KEY='abc123'\nPOSTGRES_PASSWORD='pgpw'\nPGRST_JWT_SECRET='jwt'\n" > "$APP/.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" "n\n" "$SB/out.log" env PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+      REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" HOME="$SB/home" \
+      bash -c 'cat "$1" | bash -s' _ "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_eq "i7 exit 0" "$rc" 0
+assert_contains "i7 helper was fetched" "$SB/curl.log" "scripts/deploy-common.sh"
+assert_contains "i7 rendered carries stamped password" "$APP/bundled/postgres-init.rendered.sql" "$STAMPED_PW"
+
+echo "== install: piped helper fetch failure aborts before rendering =="
+SB="$WORK/i8"; APP="$SB/app"
+mkdir -p "$APP/bundled" "$SB/home"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$APP/bundled/postgres-init.sql"
+sed -i "s/__SV_AUTHENTICATOR_PASSWORD__/$STAMPED_PW/" "$APP/bundled/postgres-init.sql"
+printf "SECRETVAULT_MASTER_KEY='abc123'\nPOSTGRES_PASSWORD='pgpw'\nPGRST_JWT_SECRET='jwt'\n" > "$APP/.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" "n\n" "$SB/out.log" env PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+      REAL_HELPER="$REPO_ROOT/scripts/deploy-common.sh" CURL_STUB_LOG="$SB/curl.log" \
+      CURL_STUB_HELPER_MODE=fail HOME="$SB/home" \
+      bash -c 'cat "$1" | bash -s' _ "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_ne "i8 exit non-zero" "$rc" 0
+assert_contains "i8 says could not load" "$SB/out.log" "could not load scripts/deploy-common.sh"
+assert_no_file "i8 no rendered file" "$APP/bundled/postgres-init.rendered.sql"
 
 echo ""
 echo "passed: $PASS_N  failed: $FAIL_N"
