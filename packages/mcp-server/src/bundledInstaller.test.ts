@@ -405,7 +405,6 @@ describe.skipIf(!hasDockerCompose)("#95 bundled installer — docker compose con
     const appBlock = rendered
       .split(/^  secretvault-mcp:\n/m)[1]
       ?.split(/\n  [a-z][a-z0-9-]*:\n/m)[0] ?? "";
-    expect(appBlock).toMatch(/SECRETVAULT_MASTER_KEY:/);
     // env_file still loads .env, so the keys appear — but the bundled
     // overlay blanks their values for the app service only.
     expect(appBlock).toMatch(/POSTGRES_PASSWORD:\s*""/);
@@ -463,6 +462,7 @@ describe.skipIf(!hasDockerCompose)("#95 bundled installer — docker compose con
     expect(environment.POSTGRES_USER).toBe("");
     expect(environment.SV_AUTHENTICATOR_PASSWORD).toBe("");
     expect(environment.SECRETVAULT_DATABASE_URL).toBe("");
+    expect(environment.SECRETVAULT_MASTER_KEY).toBe("0".repeat(64));
     expect(environment.SECRETVAULT_SUPABASE_URL).toBe("http://postgrest-proxy:8000");
   });
 
