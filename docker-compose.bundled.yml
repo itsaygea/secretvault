@@ -35,7 +35,9 @@ services:
     volumes:
       # Bootstrap PostgREST roles (authenticator/anon/service_role + auth.role())
       # on first boot only. Migrations run afterwards via the `migrate` one-shot.
-      - ./bundled/postgres-init.sql:/docker-entrypoint-initdb.d/001-secretvault-roles.sql:ro
+      # The rendered copy is untracked (installer/updater generate it from the
+      # tracked template + SV_AUTHENTICATOR_PASSWORD) so checkouts stay clean.
+      - ./bundled/postgres-init.rendered.sql:/docker-entrypoint-initdb.d/001-secretvault-roles.sql:ro
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
       # pg_isready exits 0 once the server accepts connections. Checking as the
@@ -140,6 +142,15 @@ services:
       SECRETVAULT_SUPABASE_SERVICE_KEY: ${SECRETVAULT_SUPABASE_SERVICE_KEY:?SECRETVAULT_SUPABASE_SERVICE_KEY must be set (see .env / install-server.sh)}
       # Raw JWT secret so the app can mint short-lived per-request tenant tokens.
       SECRETVAULT_PGRST_JWT_SECRET: ${SECRETVAULT_PGRST_JWT_SECRET:?SECRETVAULT_PGRST_JWT_SECRET must be set (see .env / install-server.sh)}
+    # Bundled mode: migrations already ran in the `migrate` one-shot, so bypass
+    # docker/entrypoint.sh, which would re-run migrate.js in THIS container.
+    # The app is deliberately not on `backend`, so it cannot reach postgres
+    # directly and must use PostgREST (RLS) — a compromised app cannot skip
+    # PostgREST with a direct database link. Postgres still publishes no host
+    # port. Trade-off: the app no longer self-migrates in bundled mode; the
+    # migrate one-shot (a depends_on gate above) owns schema changes.
+    entrypoint: ["node"]
+    command: ["packages/mcp-server/dist/index.js"]
     networks:
       - frontend
 

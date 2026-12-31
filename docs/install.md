@@ -135,6 +135,15 @@ In bundled mode the installer:
   postgrest-proxy → secretvault-mcp` — and verifies `/health/live` then
   `/health/ready`.
 
+The installer renders `bundled/postgres-init.rendered.sql` (untracked,
+git-ignored) from the tracked `bundled/postgres-init.sql` template plus the
+generated authenticator password, and the overlay mounts the rendered copy —
+tracked files are never edited, so the checkout stays upgradeable. In bundled
+mode the app container also skips the image entrypoint's in-container
+migration step (the `migrate` one-shot already applied the schema and the app
+is deliberately not attached to the database network), so it reaches the
+database only through PostgREST.
+
 The bundled stack provisions the PostgREST schema exposure described in
 [Step 4](#postgrest--supabase-schema-exposure-required) automatically:
 `bundled/postgres-init.sql` creates the `authenticator`/`anon`/`service_role`

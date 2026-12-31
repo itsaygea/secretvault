@@ -124,10 +124,32 @@ describe("#94 bundled PostgREST sidecar — full stack", () => {
     expect(appBlock).toMatch(/postgrest-proxy:/);
   });
 
-  it("rotates the authenticator password on re-run instead of stamping only the placeholder", () => {
+  it("renders the authenticator password into an untracked copy instead of editing the tracked template", () => {
     const install = readFileSync(resolve(repoRoot, "install-server.sh"), "utf8");
-    expect(install).toMatch(/CREATE ROLE authenticator LOGIN PASSWORD '/);
-    expect(install).not.toMatch(/s\/__SV_AUTHENTICATOR_PASSWORD__\//);
+    expect(install).toMatch(/postgres-init\.rendered\.sql/);
+    expect(install).toMatch(/__SV_AUTHENTICATOR_PASSWORD__/);
+    // The tracked template must never be sed-edited in place: that made every
+    // bundled checkout dirty and refused upgrades. (Regression: the old sed
+    // also missed its closing slash and aborted bundled installs.)
+    expect(install).not.toMatch(/sed -i[^\n]*postgres-init\.sql/);
+    expect(bundled).toMatch(/bundled\/postgres-init\.rendered\.sql:\/docker-entrypoint-initdb\.d\//);
+    expect(bundled).not.toMatch(/bundled\/postgres-init\.sql:\/docker-entrypoint-initdb\.d\//);
+  });
+
+  it("keeps the app off the backend network by bypassing the in-container migration entrypoint", () => {
+    // docker/entrypoint.sh runs migrate.js inside the app container; the app
+    // is only on `frontend` while postgres is only on `backend`, so that
+    // migrate dies with ENOTFOUND postgres and the stack never gets healthy.
+    // Bundled mode must skip the entrypoint (the migrate one-shot already ran)
+    // rather than attach the app to the database network.
+    const appBlock = bundled.split(/^  secretvault-mcp:/m).pop()!;
+    expect(appBlock).toMatch(/entrypoint:\s*\["node"\]/);
+    expect(appBlock).toMatch(/command:\s*\["packages\/mcp-server\/dist\/index\.js"\]/);
+    expect(appBlock).not.toMatch(/^\s*- backend$/m);
+    expect(appBlock).toMatch(/^\s*- frontend$/m);
+    // Postgres must still publish no host port.
+    const postgresBlock = bundled.split(/^  postgres:/m).pop()!.split(/^  migrate:/m).shift()!;
+    expect(postgresBlock).not.toMatch(/ports:/);
   });
 
   it("bootstraps PostgREST roles (authenticator/anon/service_role) on first boot", () => {
@@ -165,8 +187,12 @@ describe("#94 installer — bundled backend selector", () => {
     expect(installer).toMatch(/BUNDLED_MODE=true/);
     expect(installer).toMatch(/COMPOSE_FILES=\(-f docker-compose\.yml\)/);
     expect(installer).toMatch(/COMPOSE_FILES\+=\(-f docker-compose\.bundled\.yml\)/);
-    // The startup command must pass the selected compose files through.
-    expect(installer).toMatch(/"\$DOCKER_COMPOSE_CMD" "\$\{COMPOSE_FILES\[@\]\}" up -d --build/);
+    // The startup command must pass the selected compose files through. The
+    // compose command is an array so "docker compose" stays two words
+    // (a quoted "$DOCKER_COMPOSE_CMD" single-word string is not found).
+    expect(installer).toMatch(/"\$\{DOCKER_COMPOSE_CMD\[@\]\}" "\$\{COMPOSE_FILES\[@\]\}" up -d --build/);
+    expect(installer).toMatch(/DOCKER_COMPOSE_CMD=\(docker compose\)/);
+    expect(installer).not.toMatch(/"\$DOCKER_COMPOSE_CMD"/);
   });
 
   it("auto-generates the bundled stack credentials with openssl", () => {
@@ -203,6 +229,20 @@ describe("#94 installer — bundled backend selector", () => {
   it("verifies post-install health on /health/live and /health/ready", () => {
     expect(installer).toMatch(/\/health\/live/);
     expect(installer).toMatch(/\/health\/ready/);
+  });
+
+  it("wires external/Supabase answers into the exact .env keys the app reads", () => {
+    // Regression: the prompts set SUPABASE_SERVICE_KEY but the .env writer
+    // read SECRETVAULT_SUPABASE_SERVICE_KEY, so external installs wrote an
+    // empty service key. prompt_password must also keep its newline off
+    // stdout, or every captured value gains a leading newline.
+    expect(installer).toMatch(/SECRETVAULT_SUPABASE_SERVICE_KEY=\$\(prompt_password "Supabase Service Role Key"\)/);
+    expect(installer).not.toMatch(/^\s*SUPABASE_SERVICE_KEY=/m);
+    expect(installer).toMatch(/echo "" >&2/);
+    // The app mints per-request tenant tokens with the raw JWT secret, so
+    // external modes must prompt for it and every mode must write it.
+    expect(installer.match(/SECRETVAULT_PGRST_JWT_SECRET=\$\(prompt_password "PostgREST JWT Secret"\)/g)).toHaveLength(2);
+    expect(installer).toMatch(/printf "SECRETVAULT_PGRST_JWT_SECRET=%s/);
   });
 
   it("preserves backwards compatibility: existing-config fast path detects bundled mode", () => {

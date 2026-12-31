@@ -258,6 +258,68 @@ detect_compose_mode() {
   fi
 }
 
+check_backup_tools() {
+  # External/shared/HA backups run host pg_dump/pg_dumpall against
+  # SECRETVAULT_DATABASE_URL. Check before any backup, fetch, or deploy work
+  # so a missing tool fails fast instead of mid-upgrade. Bundled mode dumps
+  # inside the postgres container, so host tools are not required there.
+  if [ "$USE_BUNDLED" = false ]; then
+    require_command pg_dump
+    require_command pg_dumpall
+  fi
+}
+
+legacy_authenticator_password() {
+  # Password precedence: .env (written by every installer version), then the
+  # legacy installer-stamped tracked template. Prints empty when neither has
+  # a real password (pristine placeholder).
+  local pw=""
+  pw="$(read_env_value SV_AUTHENTICATOR_PASSWORD || true)"
+  if [ -z "$pw" ] && [ -f "$APP_DIR/bundled/postgres-init.sql" ]; then
+    pw="$(sed -n "s/.*CREATE ROLE authenticator LOGIN PASSWORD '\([^']*\)'.*/\1/p" "$APP_DIR/bundled/postgres-init.sql" | head -n 1)"
+    [ "$pw" = "__SV_AUTHENTICATOR_PASSWORD__" ] && pw=""
+  fi
+  printf '%s' "$pw"
+}
+
+render_bundled_init_sql() {
+  # Render the untracked init SQL the bundled postgres container mounts on
+  # first boot, from the tracked template + the preserved password.
+  [ "$USE_BUNDLED" = true ] || return 0
+  [ -f "$APP_DIR/bundled/postgres-init.sql" ] || return 0
+  local pw=""
+  local content=""
+  pw="$(legacy_authenticator_password)"
+  if [ -z "$pw" ]; then
+    warn "no SV_AUTHENTICATOR_PASSWORD found; leaving bundled/postgres-init.rendered.sql untouched"
+    return 0
+  fi
+  content="$(cat "$APP_DIR/bundled/postgres-init.sql")"
+  content="${content//__SV_AUTHENTICATOR_PASSWORD__/$pw}"
+  printf '%s' "$content" > "$APP_DIR/bundled/postgres-init.rendered.sql"
+  chmod 600 "$APP_DIR/bundled/postgres-init.rendered.sql"
+}
+
+heal_legacy_bundled_init() {
+  # Installs made before the installer stopped editing tracked files have a
+  # stamped password in bundled/postgres-init.sql, which makes the checkout
+  # look dirty and blocks the update. Preserve the password in the rendered
+  # copy, then restore the tracked template to HEAD so the release can apply.
+  [ "$USE_BUNDLED" = true ] || return 0
+  [ -f "$APP_DIR/bundled/postgres-init.sql" ] || return 0
+  git -C "$APP_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  if git -C "$APP_DIR" diff --quiet HEAD -- bundled/postgres-init.sql 2>/dev/null; then
+    return 0
+  fi
+  if [ "$DRY_RUN" = true ]; then
+    notice "legacy installer-stamped bundled/postgres-init.sql detected; a real run would preserve its password and restore the tracked template"
+    return 0
+  fi
+  render_bundled_init_sql
+  git -C "$APP_DIR" checkout HEAD -- bundled/postgres-init.sql
+  ok "restored legacy installer-stamped bundled/postgres-init.sql (authenticator password preserved)"
+}
+
 check_git_state() {
   git -C "$APP_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || \
     die "$APP_DIR is not a Git checkout; the safe updater will not overwrite a non-Git deployment"
@@ -558,6 +620,8 @@ main() {
   validate_app_dir
   select_compose_binary
   detect_compose_mode
+  check_backup_tools
+  heal_legacy_bundled_init
   check_git_state
   resolve_release_ref
 
@@ -578,6 +642,7 @@ main() {
     # verified either way. No backup: neither checkout nor database changes.
     acquire_lock
     BACKUP_DIR="(already at release; no backup taken)"
+    render_bundled_init_sql
     deploy_release
     ok "deployment re-applied and verified at ${RELEASE_REF:0:12}…"
     exit 0
@@ -600,6 +665,7 @@ main() {
   else
     apply_release
   fi
+  render_bundled_init_sql
   deploy_release
 
   echo -e "${GREEN}========================================================================${RESET}"

@@ -86,6 +86,32 @@ describe("server updater safety contract (SV-AUD-015)", () => {
     expect(script).toMatch(/deploy_release\n    ok "deployment re-applied and verified/);
   });
 
+  it("checks host pg_dump/pg_dumpall before any work on external topologies", () => {
+    // External backups run host tools against SECRETVAULT_DATABASE_URL; the
+    // check must fire before backup/fetch/deploy, not halfway through a
+    // backup. Bundled mode dumps in-container and must not require them.
+    expect(script).toMatch(/check_backup_tools\(\) \{[\s\S]*?USE_BUNDLED.*= false[\s\S]*?require_command pg_dump[\s\S]*?require_command pg_dumpall/);
+    const checkAt = script.indexOf("check_backup_tools\n");
+    expect(checkAt).toBeGreaterThan(-1);
+    expect(checkAt).toBeLessThan(script.indexOf("backup_all\n"));
+    expect(checkAt).toBeLessThan(script.indexOf("fetch_release\n"));
+  });
+
+  it("heals legacy installer-stamped bundled init SQL without losing the authenticator password", () => {
+    // Pre-fix installers stamped the per-install password into the tracked
+    // bundled/postgres-init.sql, making the checkout dirty and refusing the
+    // upgrade. The updater must preserve the password (from .env or the
+    // stamped file), render the untracked copy, and restore the template.
+    expect(script).toMatch(/heal_legacy_bundled_init\(\)/);
+    expect(script).toMatch(/SV_AUTHENTICATOR_PASSWORD/);
+    expect(script).toMatch(/postgres-init\.rendered\.sql/);
+    expect(script).toMatch(/git -C "\$APP_DIR" checkout HEAD -- bundled\/postgres-init\.sql/);
+    // Heal must run before the dirty-checkout refusal in check_git_state.
+    expect(script.indexOf("heal_legacy_bundled_init\n")).toBeLessThan(script.indexOf("check_git_state\n"));
+    // A dry run must not mutate the checkout to heal it.
+    expect(script).toMatch(/DRY_RUN.*= true.*\n.*legacy installer-stamped/s);
+  });
+
   it("keeps Compose interpolation tied to the existing environment and verifies readiness", () => {
     expect(script).toMatch(/--env-file \"\$ENV_FILE\"/);
     expect(script).toMatch(/compose up -d --build/);

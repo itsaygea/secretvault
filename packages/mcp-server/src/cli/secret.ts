@@ -62,8 +62,11 @@ function printSecretUsage() {
   console.log("Usage: secretvault-mcp [list|create|rotate|delete] [--url <url>] [--key <key>]");
 }
 
-export async function handleSecretCli(): Promise<void> {
-  const args = process.argv.slice(2);
+export async function handleSecretCli(argv: string[] = process.argv.slice(2)): Promise<void> {
+  // index.ts dispatches on argv[2] === "secret" and calls us with the full
+  // process argv still intact, so "secret" is args[0] here and the real
+  // subcommand (list/create/rotate/delete) is args[1]. Strip it when present.
+  const args = argv[0] === "secret" ? argv.slice(1) : argv;
 
   if (args.includes("--help") || args.includes("-h") || args[0] === "help") {
     printSecretUsage();

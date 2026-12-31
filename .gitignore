@@ -1,6 +1,7 @@
 node_modules/
 dist/
 .env
+bundled/postgres-init.rendered.sql
 .local/
 *.tsbuildinfo
 AYGEA.md

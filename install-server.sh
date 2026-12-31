@@ -98,7 +98,9 @@ prompt_password() {
   local prompt="$1"
   local input
   read -srp "$(echo -e "${BOLD}${prompt}${RESET}: ")" input < /dev/tty
-  echo ""
+  # Newline goes to stderr: this function's stdout is captured by callers, so
+  # an stdout newline here would become a leading newline in every value.
+  echo "" >&2
   echo "$input"
 }
 
@@ -187,11 +189,13 @@ if ! command -v docker &>/dev/null; then
   exit 1
 fi
 
-DOCKER_COMPOSE_CMD=""
+# Array, not a string: "docker compose" must stay two words when expanded
+# as "${DOCKER_COMPOSE_CMD[@]}"; a quoted single-word string is not found.
+DOCKER_COMPOSE_CMD=()
 if docker compose version &>/dev/null; then
-  DOCKER_COMPOSE_CMD="docker compose"
+  DOCKER_COMPOSE_CMD=(docker compose)
 elif command -v docker-compose &>/dev/null; then
-  DOCKER_COMPOSE_CMD="docker-compose"
+  DOCKER_COMPOSE_CMD=(docker-compose)
 else
   echo -e "${RED}Error: Docker Compose (docker compose or docker-compose) is not installed.${RESET}" >&2
   exit 1
@@ -296,7 +300,7 @@ if [ -f "$ENV_FILE" ]; then
     if grep -q "^POSTGRES_PASSWORD=" "$ENV_FILE"; then
       COMPOSE_FILES+=(-f docker-compose.bundled.yml)
     fi
-    "$DOCKER_COMPOSE_CMD" "${COMPOSE_FILES[@]}" up -d
+    "${DOCKER_COMPOSE_CMD[@]}" "${COMPOSE_FILES[@]}" up -d
 
     echo -e "${BOLD}Waiting for SecretVault server health check...${RESET}"
     HEALTHY=false
@@ -393,13 +397,16 @@ case "$BACKEND_OPTION" in
     DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}"
     DB_SSL="false"
     echo -e "${GREEN}✓ Postgres password, PostgREST JWT secret, and service key generated.${RESET}"
-    # SV-AUD-013: stamp the per-install authenticator password into the bundled
-    # postgres init SQL (bind-mounted into postgres on first boot). The placeholder
-    # is replaced only here, so each install gets a unique network-internal password.
+    # SV-AUD-013: render the per-install authenticator password into an
+    # UNTRACKED copy of the bundled postgres init SQL (bind-mounted into
+    # postgres on first boot). The tracked template keeps its placeholder so
+    # the checkout stays clean and upgrade-server.sh can fast-forward;
+    # editing the tracked file made every bundled install refuse to upgrade.
     if [ -f bundled/postgres-init.sql ]; then
-      # Match the placeholder or a previously stamped password so re-runs
-      # rotate the authenticator password instead of only the first install.
-      sed -i -E "s/(CREATE ROLE authenticator LOGIN PASSWORD ')[^']*/\1${SV_AUTHENTICATOR_PASSWORD}" bundled/postgres-init.sql
+      INIT_SQL="$(cat bundled/postgres-init.sql)"
+      INIT_SQL="${INIT_SQL//__SV_AUTHENTICATOR_PASSWORD__/$SV_AUTHENTICATOR_PASSWORD}"
+      printf '%s' "$INIT_SQL" > bundled/postgres-init.rendered.sql
+      chmod 600 bundled/postgres-init.rendered.sql
     fi
     ;;
   2)
@@ -452,9 +459,16 @@ case "$BACKEND_OPTION" in
       SUPABASE_URL=$(prompt_with_default "PostgREST / Supabase REST URL" "https://supabase.example.com")
     done
     echo -e "\nSECRETVAULT_SUPABASE_SERVICE_KEY is the administrative service_role JWT key."
-    SUPABASE_SERVICE_KEY=$(prompt_password "Supabase Service Role Key")
-    if [ -z "$SUPABASE_SERVICE_KEY" ]; then
+    SECRETVAULT_SUPABASE_SERVICE_KEY=$(prompt_password "Supabase Service Role Key")
+    if [ -z "$SECRETVAULT_SUPABASE_SERVICE_KEY" ]; then
       echo -e "${RED}Error: Supabase Service Role Key cannot be empty.${RESET}" >&2
+      exit 1
+    fi
+    echo -e "\nSECRETVAULT_PGRST_JWT_SECRET is the PostgREST JWT secret the app uses to mint per-request tenant tokens."
+    echo "(Self-hosted PostgREST: its PGRST_JWT_SECRET; Supabase project: the API JWT secret.)"
+    SECRETVAULT_PGRST_JWT_SECRET=$(prompt_password "PostgREST JWT Secret")
+    if [ -z "$SECRETVAULT_PGRST_JWT_SECRET" ]; then
+      echo -e "${RED}Error: PostgREST JWT Secret cannot be empty.${RESET}" >&2
       exit 1
     fi
     ;;
@@ -470,9 +484,16 @@ case "$BACKEND_OPTION" in
 
     echo -e "\nSECRETVAULT_SUPABASE_SERVICE_KEY is the administrative service_role JWT key."
     echo "(Found in Supabase Dashboard > Settings > API > service_role key)"
-    SUPABASE_SERVICE_KEY=$(prompt_password "Supabase Service Role Key")
-    if [ -z "$SUPABASE_SERVICE_KEY" ]; then
+    SECRETVAULT_SUPABASE_SERVICE_KEY=$(prompt_password "Supabase Service Role Key")
+    if [ -z "$SECRETVAULT_SUPABASE_SERVICE_KEY" ]; then
       echo -e "${RED}Error: Supabase Service Role Key cannot be empty.${RESET}" >&2
+      exit 1
+    fi
+    echo -e "\nSECRETVAULT_PGRST_JWT_SECRET is the raw JWT secret the app uses to mint per-request tenant tokens."
+    echo "(Found in Supabase Dashboard > Settings > API > JWT secret.)"
+    SECRETVAULT_PGRST_JWT_SECRET=$(prompt_password "PostgREST JWT Secret")
+    if [ -z "$SECRETVAULT_PGRST_JWT_SECRET" ]; then
+      echo -e "${RED}Error: PostgREST JWT Secret cannot be empty.${RESET}" >&2
       exit 1
     fi
 
@@ -655,6 +676,9 @@ umask 077
   printf "SECRETVAULT_SUPABASE_SERVICE_KEY=%s\n" "$(env_quote "$SECRETVAULT_SUPABASE_SERVICE_KEY")"
   printf "SECRETVAULT_DATABASE_URL=%s\n" "$(env_quote "$DATABASE_URL")"
   printf "SECRETVAULT_DATABASE_SSL=%s\n" "${DB_SSL:-true}"
+  # Always written: bundled mode sets it from the generated secret above;
+  # external/Supabase modes prompt for it (the app mints tenant JWTs with it).
+  printf "SECRETVAULT_PGRST_JWT_SECRET=%s\n" "$(env_quote "$SECRETVAULT_PGRST_JWT_SECRET")"
 
   printf '\n'
   printf '# ── Admin Bootstrap Password ──────────────────────────────────────────\n'
@@ -686,9 +710,9 @@ umask 077
     printf "POSTGRES_USER=%s\n" "$(env_quote "$POSTGRES_USER")"
     printf "POSTGRES_PASSWORD=%s\n" "$(env_quote "$POSTGRES_PASSWORD")"
     printf "PGRST_JWT_SECRET=%s\n" "$(env_quote "$PGRST_JWT_SECRET")"
-    # SV-AUD-013: raw JWT secret (app mints per-request tenant JWTs) + per-install
-    # authenticator password (consumed by the rendered postgres-init.sql).
-    printf "SECRETVAULT_PGRST_JWT_SECRET=%s\n" "$(env_quote "$SECRETVAULT_PGRST_JWT_SECRET")"
+    # SV-AUD-013: per-install authenticator password (consumed by the
+    # rendered postgres-init.sql). SECRETVAULT_PGRST_JWT_SECRET is written
+    # unconditionally above.
     printf "SV_AUTHENTICATOR_PASSWORD=%s\n" "$(env_quote "$SV_AUTHENTICATOR_PASSWORD")"
   fi
 } > "$ENV_TMP"
@@ -705,7 +729,7 @@ echo -e "\n${BOLD}Starting SecretVault Docker stack...${RESET}"
 if [ "$BUNDLED_MODE" = true ]; then
   echo -e "${CYAN}(bundled mode: docker compose -f docker-compose.yml -f docker-compose.bundled.yml)${RESET}"
 fi
-"$DOCKER_COMPOSE_CMD" "${COMPOSE_FILES[@]}" up -d --build
+"${DOCKER_COMPOSE_CMD[@]}" "${COMPOSE_FILES[@]}" up -d --build
 
 echo -e "\n${BOLD}Verifying SecretVault health checks (/health/live then /health/ready)...${RESET}"
 # Bundled mode boots postgres -> migrate -> postgrest -> proxy -> app, so the
@@ -758,7 +782,7 @@ if [ "$HEALTHY" = true ]; then
   echo -e "${GREEN}========================================================================${RESET}\n"
 else
   echo -e "\n${RED}Error: SecretVault container started, but /health/ready check failed after $((MAX_ATTEMPTS * 2))s.${RESET}"
-  echo "Check container logs using: $DOCKER_COMPOSE_CMD ${COMPOSE_FILES[*]} logs secretvault-mcp"
+  echo "Check container logs using: ${DOCKER_COMPOSE_CMD[*]} ${COMPOSE_FILES[*]} logs secretvault-mcp"
   exit 1
 fi
 }

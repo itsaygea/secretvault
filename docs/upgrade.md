@@ -5,6 +5,14 @@ without changing the encryption master key or deleting existing data.
 
 ## Before you upgrade
 
+Host prerequisites for the automated updater: `git`, Docker with Compose,
+`curl`, `tar`, `flock`, `awk`, and — for external, shared/HA, or Supabase
+PostgreSQL only — `pg_dump` and `pg_dumpall` (prefer the same PostgreSQL major
+version as the server). The updater checks for `pg_dump`/`pg_dumpall` before
+doing any backup or checkout work and fails immediately if they are missing.
+Bundled Compose installations dump from inside the postgres container and do
+not need the host tools.
+
 1. Schedule a short maintenance window. The container runs database migrations
    before it accepts traffic.
 2. Back up both the database and the original `SECRETVAULT_MASTER_KEY`.
@@ -123,6 +131,22 @@ installation owns the PostgreSQL container and its Compose volume.
 The entrypoint runs the pending migrations before starting the server. Do not
 run `docker compose down -v`; the `-v` option can delete the bundled database
 volume.
+
+After applying migrations the migration runner sends
+`NOTIFY pgrst, 'reload schema'`, which tells PostgREST (self-hosted and
+Supabase alike) to drop its cached schema. Without that reload, a newly added
+RPC or table returns 404 until PostgREST restarts. If you still see a 404 for
+a just-migrated RPC on an external deployment, reload manually with
+`SELECT pg_notify('pgrst', 'reload schema');` against the database, restart
+the PostgREST service, or use the Supabase Dashboard reload button.
+
+Bundled installs created by older installers have the per-install
+authenticator password stamped into the tracked
+`bundled/postgres-init.sql`. The updater preserves that password (it is also
+in `.env` as `SV_AUTHENTICATOR_PASSWORD`), renders the untracked
+`bundled/postgres-init.rendered.sql` the overlay actually mounts, restores the
+tracked template, and then upgrades normally — no password is lost and no
+manual Git cleanup is needed.
 
 ## Registry-image upgrade
 
