@@ -32,7 +32,16 @@ describe("server updater safety contract (SV-AUD-015)", () => {
     expect(script).toMatch(/pg_dump/);
     expect(script).toMatch(/pg_dumpall/);
     expect(script).toMatch(/SHA256SUMS/);
-    expect(script).toMatch(/backup_all\n  fetch_release\n  if \[ "\$TRACKED_DIRTY" = true \]; then/);
+    // Ordering on the normal upgrade path: backup first, then the legacy
+    // heal (the .env/checkout-mutating step), then fetch and apply/adopt.
+    const backupAt = script.indexOf("backup_all\n");
+    const healAt = script.indexOf("heal_legacy_bundled_init\n", backupAt);
+    const fetchAt = script.indexOf("fetch_release\n", backupAt);
+    expect(backupAt).toBeGreaterThan(-1);
+    expect(healAt).toBeGreaterThan(backupAt);
+    expect(fetchAt).toBeGreaterThan(healAt);
+    expect(script.indexOf('adopt_matching_release "$RELEASE_REF"', fetchAt)).toBeGreaterThan(fetchAt);
+    expect(script.indexOf("apply_release\n", fetchAt)).toBeGreaterThan(fetchAt);
   });
 
   it("supports the bundled and external/shared HA database topologies", () => {
@@ -66,7 +75,9 @@ describe("server updater safety contract (SV-AUD-015)", () => {
   it("never sources .env or prints its credential values", () => {
     expect(script).toMatch(/never eval or source \.env/);
     expect(executableLines).not.toMatch(/(^|[;&|])\s*(?:source|\.)\s+.*\.env/);
-    expect(executableLines).not.toMatch(/(?:cat|echo|printf)[^\n]*\.env/);
+    // Word boundaries: without them "cat" inside "authenticator" in a
+    // static status message matches, though no command prints .env values.
+    expect(executableLines).not.toMatch(/\b(?:cat|echo|printf)\b[^\n]*\.env/);
   });
 
   it("fetches the full release history so merge-commit targets can fast-forward", () => {
@@ -106,8 +117,21 @@ describe("server updater safety contract (SV-AUD-015)", () => {
     expect(script).toMatch(/SV_AUTHENTICATOR_PASSWORD/);
     expect(script).toMatch(/postgres-init\.rendered\.sql/);
     expect(script).toMatch(/git -C "\$APP_DIR" checkout HEAD -- bundled\/postgres-init\.sql/);
-    // Heal must run before the dirty-checkout refusal in check_git_state.
-    expect(script.indexOf("heal_legacy_bundled_init\n")).toBeLessThan(script.indexOf("check_git_state\n"));
+    // Heal mutates .env and the checkout, so it must run only after the
+    // main() gates (check_git_state detached/staged checks and
+    // resolve_release_ref), and on the normal path after backup_all and
+    // before fetch_release. It re-derives TRACKED_DIRTY afterwards, so a
+    // healed sole difference still fast-forwards. The lock, confirmation,
+    // and dry-run gates are covered behaviourally by
+    // scripts/test-deploy-scripts.sh (s3-s8).
+    const checkAt = script.indexOf("check_git_state\n");
+    expect(checkAt).toBeGreaterThan(-1);
+    expect(script.indexOf("heal_legacy_bundled_init\n")).toBeGreaterThan(checkAt);
+    expect(script.indexOf("heal_legacy_bundled_init\n")).toBeGreaterThan(script.indexOf("resolve_release_ref\n"));
+    const backupAt = script.indexOf("backup_all\n");
+    const normalHealAt = script.indexOf("heal_legacy_bundled_init\n", backupAt);
+    expect(normalHealAt).toBeGreaterThan(backupAt);
+    expect(normalHealAt).toBeLessThan(script.indexOf("fetch_release\n", backupAt));
     // A dry run must not mutate the checkout to heal it.
     expect(script).toMatch(/DRY_RUN.*= true.*\n.*legacy installer-stamped/s);
   });
