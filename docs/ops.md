@@ -95,7 +95,7 @@ environment.
 
 Follow the [Upgrade Guide](upgrade.md) before upgrading an existing
 installation. It covers the required PostgREST JWT secret, database backup,
-automatic migrations `024–030`, bundled versus external PostgreSQL Compose
+automatic migrations `024–031`, bundled versus external PostgreSQL Compose
 commands, the automated `upgrade-server.sh` updater, verification, and rollback
 cautions.
 

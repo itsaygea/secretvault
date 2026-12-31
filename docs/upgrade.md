@@ -155,6 +155,11 @@ The current release adds these forward-only migrations:
   non-DML privileges from `service_role` on tenant tables.
 - `030_remove_proxy_service_role_policy.sql` removes the obsolete proxy-token
   bootstrap policy after direct service-role privileges are gone.
+- `031_rate_limit_service_role_policy.sql` lets `service_role` use only
+  `secretvault.rate_limit_buckets` (for pre-auth login rate limiting) and adds
+  the atomic never-shorten `rate_limit_set_cooldown` RPC. Existing bundled
+  installs pick it up from the one-shot `migrate` service on upgrade; the
+  first-boot `postgres-init.sql` roles are unchanged.
 
 If the installation already has `secretvault.schema_migrations`, leave
 `SECRETVAULT_MIGRATIONS_BASELINE` unset. The runner will apply only migrations
