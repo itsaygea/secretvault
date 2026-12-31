@@ -177,6 +177,21 @@ mint_service_role_jwt() {
   printf '%s.%s' "$signing_input" "$sig"
 }
 
+# Render bundled/postgres-init.rendered.sql (untracked; the postgres
+# container bind-mounts it on first boot) from the tracked template plus
+# the given per-install authenticator password.
+render_bundled_postgres_init() {
+  local pw="$1"
+  local init_sql=""
+  [ -f bundled/postgres-init.sql ] || return 0
+  init_sql="$(cat bundled/postgres-init.sql)"
+  init_sql="${init_sql//__SV_AUTHENTICATOR_PASSWORD__/$pw}"
+  printf '%s' "$init_sql" > bundled/postgres-init.rendered.sql
+  # 0644: the postgres container user must read the bind mount (0600 made
+  # first boot fail with "Permission denied").
+  chmod 644 bundled/postgres-init.rendered.sql
+}
+
 banner
 
 # ------------------------------------------------------------------------------
@@ -299,6 +314,22 @@ if [ -f "$ENV_FILE" ]; then
     COMPOSE_FILES=(-f docker-compose.yml)
     if grep -q "^POSTGRES_PASSWORD=" "$ENV_FILE"; then
       COMPOSE_FILES+=(-f docker-compose.bundled.yml)
+      # Render the untracked init SQL bundled postgres bind-mounts on first
+      # boot. A hand-pulled old install has .env but no rendered copy (it is
+      # untracked), and Docker would mount a directory in its place.
+      EXISTING_SV_PW=""
+      if grep -q "^SV_AUTHENTICATOR_PASSWORD=" "$ENV_FILE"; then
+        EXISTING_SV_PW=$(grep "^SV_AUTHENTICATOR_PASSWORD=" "$ENV_FILE" | tail -n 1 | cut -d'=' -f2- | tr -d '"' | tr -d "'")
+      fi
+      if { [ -z "$EXISTING_SV_PW" ] || [ "$EXISTING_SV_PW" = "__SV_AUTHENTICATOR_PASSWORD__" ]; } && [ -f bundled/postgres-init.sql ]; then
+        # Pre-.env installs stamped the password into the tracked template.
+        EXISTING_SV_PW=$(sed -n "s/.*CREATE ROLE authenticator LOGIN PASSWORD '\([^']*\)'.*/\1/p" bundled/postgres-init.sql | head -n 1)
+      fi
+      if [ -z "$EXISTING_SV_PW" ] || [ "$EXISTING_SV_PW" = "__SV_AUTHENTICATOR_PASSWORD__" ]; then
+        echo -e "${RED}Error: bundled mode detected but no SV_AUTHENTICATOR_PASSWORD found in .env or bundled/postgres-init.sql; cannot render bundled/postgres-init.rendered.sql. Aborting.${RESET}" >&2
+        exit 1
+      fi
+      render_bundled_postgres_init "$EXISTING_SV_PW"
     fi
     "${DOCKER_COMPOSE_CMD[@]}" "${COMPOSE_FILES[@]}" up -d
 
@@ -398,20 +429,10 @@ case "$BACKEND_OPTION" in
     DB_SSL="false"
     echo -e "${GREEN}✓ Postgres password, PostgREST JWT secret, and service key generated.${RESET}"
     # SV-AUD-013: render the per-install authenticator password into an
-    # UNTRACKED copy of the bundled postgres init SQL (bind-mounted into
-    # postgres on first boot). The tracked template keeps its placeholder so
-    # the checkout stays clean and upgrade-server.sh can fast-forward;
-    # editing the tracked file made every bundled install refuse to upgrade.
-    if [ -f bundled/postgres-init.sql ]; then
-      INIT_SQL="$(cat bundled/postgres-init.sql)"
-      INIT_SQL="${INIT_SQL//__SV_AUTHENTICATOR_PASSWORD__/$SV_AUTHENTICATOR_PASSWORD}"
-      printf '%s' "$INIT_SQL" > bundled/postgres-init.rendered.sql
-      # Readable by the postgres container user (bind mount): 0600 here made
-      # first boot fail with "Permission denied" reading the init SQL. The
-      # file holds only the network-internal authenticator password; the
-      # postgres port is never published on the host.
-      chmod 644 bundled/postgres-init.rendered.sql
-    fi
+    # UNTRACKED copy of the bundled postgres init SQL. The tracked template
+    # keeps its placeholder so the checkout stays clean and
+    # upgrade-server.sh can fast-forward.
+    render_bundled_postgres_init "$SV_AUTHENTICATOR_PASSWORD"
     ;;
   2)
     echo -e "${CYAN}--- Step 3: PostgreSQL Database URL ---${RESET}"

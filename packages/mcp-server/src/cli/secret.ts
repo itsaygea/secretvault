@@ -59,7 +59,7 @@ import { loadClientCredentials } from "./credentialStore.js";
 
 function printSecretUsage() {
   console.log("SecretVault Terminal Secret Manager");
-  console.log("Usage: secretvault-mcp [list|create|rotate|delete] [--url <url>] [--key <key>]");
+  console.log("Usage: secretvault-mcp secret [list|create|rotate|delete] [--url <url>] [--key <key>]");
 }
 
 export async function handleSecretCli(argv: string[] = process.argv.slice(2)): Promise<void> {

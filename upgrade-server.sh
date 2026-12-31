@@ -305,8 +305,10 @@ render_bundled_init_sql() {
 heal_legacy_bundled_init() {
   # Installs made before the installer stopped editing tracked files have a
   # stamped password in bundled/postgres-init.sql, which makes the checkout
-  # look dirty and blocks the update. Preserve the password in the rendered
-  # copy, then restore the tracked template to HEAD so the release can apply.
+  # look dirty and blocks the update. main() calls this only after ref
+  # validation, detached/staged checks, the lock, and confirmation. It
+  # restores the tracked template only when the stamped password line is
+  # the sole difference from HEAD; any other local change stops the update.
   [ "$USE_BUNDLED" = true ] || return 0
   [ -f "$APP_DIR/bundled/postgres-init.sql" ] || return 0
   git -C "$APP_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
@@ -317,9 +319,58 @@ heal_legacy_bundled_init() {
     notice "legacy installer-stamped bundled/postgres-init.sql detected; a real run would preserve its password and restore the tracked template"
     return 0
   fi
-  render_bundled_init_sql
+
+  local stamped=""
+  local head_content=""
+  local work_content=""
+  local expected=""
+  stamped="$(sed -n "s/.*CREATE ROLE authenticator LOGIN PASSWORD '\([^']*\)'.*/\1/p" "$APP_DIR/bundled/postgres-init.sql" | head -n 1)"
+  head_content="$(git -C "$APP_DIR" show HEAD:bundled/postgres-init.sql)" || \
+    die "cannot read bundled/postgres-init.sql from HEAD; refusing to discard local changes"
+  work_content="$(cat "$APP_DIR/bundled/postgres-init.sql")"
+  if [ -z "$stamped" ] || [ "$stamped" = "__SV_AUTHENTICATOR_PASSWORD__" ]; then
+    die "bundled/postgres-init.sql differs from HEAD without a stamped authenticator password; refusing to discard local changes — inspect, commit, or revert it manually, then re-run"
+  fi
+  expected="${head_content//__SV_AUTHENTICATOR_PASSWORD__/$stamped}"
+  if [ "$expected" != "$work_content" ]; then
+    die "bundled/postgres-init.sql has local changes beyond the legacy stamped authenticator password; refusing to discard them — inspect, commit, or revert it manually, then re-run"
+  fi
+
+  # Persist the recovered password to .env when .env has none, so later
+  # renders keep using it after the tracked template is restored (and do
+  # not warn that no password was found).
+  local env_pw=""
+  env_pw="$(read_env_value SV_AUTHENTICATOR_PASSWORD || true)"
+  if [ -z "$env_pw" ] || [ "$env_pw" = "__SV_AUTHENTICATOR_PASSWORD__" ]; then
+    local env_tmp=""
+    local line=""
+    local replaced=false
+    env_tmp="$(mktemp "$APP_DIR/.env.heal.XXXXXX")"
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        SV_AUTHENTICATOR_PASSWORD=*)
+          printf "SV_AUTHENTICATOR_PASSWORD='%s'\n" "$stamped" >> "$env_tmp"
+          replaced=true
+          ;;
+        *) printf '%s\n' "$line" >> "$env_tmp" ;;
+      esac
+    done < "$ENV_FILE"
+    if [ "$replaced" = false ]; then
+      printf "SV_AUTHENTICATOR_PASSWORD='%s'\n" "$stamped" >> "$env_tmp"
+    fi
+    chmod 600 "$env_tmp"
+    mv "$env_tmp" "$ENV_FILE"
+  fi
+
   git -C "$APP_DIR" checkout HEAD -- bundled/postgres-init.sql
-  ok "restored legacy installer-stamped bundled/postgres-init.sql (authenticator password preserved)"
+  render_bundled_init_sql
+  # The heal may have been the only tracked difference check_git_state saw.
+  if git -C "$APP_DIR" diff --quiet; then
+    TRACKED_DIRTY=false
+  else
+    TRACKED_DIRTY=true
+  fi
+  ok "restored legacy installer-stamped bundled/postgres-init.sql (authenticator password preserved in .env)"
 }
 
 check_git_state() {
@@ -623,7 +674,6 @@ main() {
   select_compose_binary
   detect_compose_mode
   check_backup_tools
-  heal_legacy_bundled_init
   check_git_state
   resolve_release_ref
 
@@ -634,6 +684,7 @@ main() {
     verify_compose_config || die "current Compose configuration is invalid; no update was attempted"
     confirm_plan
     if [ "$DRY_RUN" = true ]; then
+      heal_legacy_bundled_init
       ok "dry run complete; no files or containers were changed"
       exit 0
     fi
@@ -643,6 +694,7 @@ main() {
     # is a cached, near-no-op build when nothing changed, and readiness is
     # verified either way. No backup: neither checkout nor database changes.
     acquire_lock
+    heal_legacy_bundled_init
     BACKUP_DIR="(already at release; no backup taken)"
     render_bundled_init_sql
     deploy_release
@@ -656,11 +708,15 @@ main() {
   fi
   confirm_plan
   if [ "$DRY_RUN" = true ]; then
+    heal_legacy_bundled_init
     ok "dry run complete; no files or containers were changed"
     exit 0
   fi
 
   backup_all
+  # After backup + lock + confirmation: restore a legacy stamped template
+  # (sole-difference validated) so the fast-forward below can apply.
+  heal_legacy_bundled_init
   fetch_release
   if [ "$TRACKED_DIRTY" = true ]; then
     adopt_matching_release "$RELEASE_REF"

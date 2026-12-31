@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# Focused regression tests for upgrade-server.sh legacy heal and
+# install-server.sh existing-.env fast path (bundled postgres-init render).
+# Stub docker/curl/git-fetch; no network, no real containers.
+# Run: bash scripts/test-deploy-scripts.sh   (exits non-zero on any failure)
+
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REAL_GIT="$(command -v git)"
+for c in python3 flock mktemp timeout; do
+  command -v "$c" >/dev/null 2>&1 || { echo "missing required command: $c" >&2; exit 2; }
+done
+
+WORK="$(mktemp -d)"
+STUB_BIN="$WORK/stub-bin"
+mkdir -p "$STUB_BIN"
+PASS_N=0
+FAIL_N=0
+
+cleanup() {
+  if [ "$FAIL_N" -eq 0 ]; then rm -rf "$WORK"; else echo "Work dir kept for debugging: $WORK"; fi
+}
+trap cleanup EXIT
+
+pass() { PASS_N=$((PASS_N + 1)); echo "ok - $1"; }
+fail() { FAIL_N=$((FAIL_N + 1)); echo "FAIL - $1"; }
+assert_eq() { if [ "$2" = "$3" ]; then pass "$1"; else fail "$1 (got: $2 | want: $3)"; fi; }
+assert_ne() { if [ "$2" != "$3" ]; then pass "$1"; else fail "$1 (both: $2)"; fi; }
+assert_contains() { if grep -qF -- "$3" "$2" 2>/dev/null; then pass "$1"; else fail "$1 (missing '$3' in $2)"; sed 's/^/    | /' "$2" 2>/dev/null | tail -n 15; fi; }
+assert_not_contains() { if grep -qF -- "$3" "$2" 2>/dev/null; then fail "$1 (unexpected '$3' in $2)"; else pass "$1"; fi; }
+assert_file() { if [ -f "$2" ]; then pass "$1"; else fail "$1 (no file: $2)"; fi; }
+assert_no_file() { if [ ! -e "$2" ]; then pass "$1"; else fail "$1 (unexpected file: $2)"; fi; }
+assert_mode_644() { if [ "$(stat -c %a "$2" 2>/dev/null)" = "644" ]; then pass "$1"; else fail "$1 (mode: $(stat -c %a "$2" 2>/dev/null))"; fi; }
+
+# --- stubs ------------------------------------------------------------------
+cat > "$STUB_BIN/docker" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${DOCKER_STUB_LOG:-/dev/null}"
+case "$*" in
+  *"compose version"*) echo "Docker Compose version v2.stub" ;;
+  *"ps -q postgres"*) echo "fake-postgres-id" ;;
+  *"secretvault-mcp wget"*) echo '{"status":"ok"}' ;;
+  *"exec -T postgres pg_dumpall"*) echo "-- fake globals" ;;
+  *"exec -T postgres pg_dump"*) echo "fake-dump" ;;
+  *) : ;;
+esac
+exit 0
+EOF
+cat > "$STUB_BIN/curl" <<'EOF'
+#!/usr/bin/env bash
+echo '{"status":"ok"}'
+exit 0
+EOF
+cat > "$STUB_BIN/git" <<'EOF'
+#!/usr/bin/env bash
+# Redirect only fetch (to a local bare test remote); delegate everything else.
+if [ "${1:-}" = "-C" ] && [ "${3:-}" = "fetch" ]; then
+  _dir="$2"; _sha=""
+  for _a in "$@"; do _sha="$_a"; done
+  exec "$REAL_GIT" -C "$_dir" fetch --no-tags "$TEST_REMOTE" "$_sha"
+fi
+exec "$REAL_GIT" "$@"
+EOF
+cat > "$STUB_BIN/ptyrun.py" <<'EOF'
+import os, pty, select, sys, time
+cwd, answer, cmd = sys.argv[1], sys.argv[2].encode().decode("unicode_escape"), sys.argv[3:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(cwd)
+    os.execvp(cmd[0], cmd)
+os.write(fd, answer.encode())
+status = None
+deadline = time.time() + 25
+while time.time() < deadline:
+    wpid, st = os.waitpid(pid, os.WNOHANG)
+    if wpid == pid:
+        status = st
+        break
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if r:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            data = b""
+        if data:
+            sys.stdout.buffer.write(data)
+            sys.stdout.buffer.flush()
+if status is None:
+    os.kill(pid, 9)
+    _, status = os.waitpid(pid, 0)
+    sys.stdout.write("[ptyrun timeout]\n")
+while True:
+    r, _, _ = select.select([fd], [], [], 0.2)
+    if not r:
+        break
+    try:
+        data = os.read(fd, 4096)
+    except OSError:
+        break
+    if not data:
+        break
+    sys.stdout.buffer.write(data)
+sys.exit(os.waitstatus_to_exitcode(status))
+EOF
+chmod +x "$STUB_BIN/docker" "$STUB_BIN/curl" "$STUB_BIN/git"
+
+pty_run() { # cwd answer logfile cmd...
+  local cwd="$1" answer="$2" log="$3"
+  shift 3
+  timeout 30 python3 "$STUB_BIN/ptyrun.py" "$cwd" "$answer" "$@" > "$log" 2>&1
+}
+
+# --- upgrade-server.sh sandboxes --------------------------------------------
+STAMPED_PW="stamp3dP4ssw0rd"
+SB=""; APP=""; BKP=""; HEAD_SHA=""
+
+make_upgrade_sandbox() {
+  SB="$WORK/$1"; APP="$SB/app"; BKP="$SB/backups"
+  mkdir -p "$APP/bundled"
+  cp "$REPO_ROOT/bundled/postgres-init.sql" "$APP/bundled/postgres-init.sql"
+  cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+  cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+  printf '# Sandbox\n' > "$APP/README.md"
+  printf 'POSTGRES_PASSWORD=testpgpw\nPGRST_JWT_SECRET=testjwt\nSECRETVAULT_MASTER_KEY=deadbeef\n' > "$APP/.env"
+  chmod 600 "$APP/.env"
+  "$REAL_GIT" -C "$APP" init -q -b main
+  "$REAL_GIT" -C "$APP" config user.email test@example.invalid
+  "$REAL_GIT" -C "$APP" config user.name Sandbox
+  "$REAL_GIT" -C "$APP" add bundled/postgres-init.sql docker-compose.yml docker-compose.bundled.yml README.md
+  "$REAL_GIT" -C "$APP" commit -qm init
+  HEAD_SHA="$("$REAL_GIT" -C "$APP" rev-parse HEAD)"
+}
+
+stamp_template() { sed -i "s/__SV_AUTHENTICATOR_PASSWORD__/$STAMPED_PW/" "$APP/bundled/postgres-init.sql"; }
+
+run_upgrade() {
+  ( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="${TEST_REMOTE:-}" \
+      SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+      timeout 60 bash "$REPO_ROOT/upgrade-server.sh" --dir "$APP" --backup-dir "$BKP" "$@" \
+      > "$SB/out.log" 2>&1 )
+}
+
+assert_untouched() { # desc-prefix: tracked still stamped, .env has no SV pw, no rendered
+  assert_contains "$1: tracked file still stamped" "$APP/bundled/postgres-init.sql" "$STAMPED_PW"
+  assert_not_contains "$1: .env unchanged" "$APP/.env" "SV_AUTHENTICATOR_PASSWORD"
+  assert_no_file "$1: no rendered file" "$APP/bundled/postgres-init.rendered.sql"
+}
+
+echo "== upgrade: stamped-only heal (already at release) =="
+make_upgrade_sandbox s1; stamp_template
+run_upgrade --ref "$HEAD_SHA" --yes; rc=$?
+assert_eq "s1 exit 0" "$rc" 0
+assert_contains "s1 tracked template restored" "$APP/bundled/postgres-init.sql" "__SV_AUTHENTICATOR_PASSWORD__"
+assert_not_contains "s1 tracked template unstamped" "$APP/bundled/postgres-init.sql" "$STAMPED_PW"
+assert_contains "s1 password persisted to .env" "$APP/.env" "SV_AUTHENTICATOR_PASSWORD='$STAMPED_PW'"
+assert_contains "s1 rendered carries password" "$APP/bundled/postgres-init.rendered.sql" "$STAMPED_PW"
+assert_not_contains "s1 rendered has no placeholder" "$APP/bundled/postgres-init.rendered.sql" "__SV_AUTHENTICATOR_PASSWORD__"
+assert_not_contains "s1 no spurious warning" "$SB/out.log" "no SV_AUTHENTICATOR_PASSWORD found"
+if "$REAL_GIT" -C "$APP" diff --quiet; then pass "s1 working tree clean for tracked files"; else fail "s1 working tree clean for tracked files"; fi
+
+echo "== upgrade: extra local change beyond stamp stops =="
+make_upgrade_sandbox s2; stamp_template
+printf '\n-- operator note\n' >> "$APP/bundled/postgres-init.sql"
+run_upgrade --ref "$HEAD_SHA" --yes; rc=$?
+assert_ne "s2 exit non-zero" "$rc" 0
+assert_contains "s2 says why" "$SB/out.log" "beyond the legacy stamped authenticator password"
+assert_contains "s2 extra change preserved" "$APP/bundled/postgres-init.sql" "operator note"
+assert_not_contains "s2 .env unchanged" "$APP/.env" "SV_AUTHENTICATOR_PASSWORD"
+assert_no_file "s2 no rendered file" "$APP/bundled/postgres-init.rendered.sql"
+
+echo "== upgrade: invalid ref leaves checkout untouched =="
+make_upgrade_sandbox s3; stamp_template
+run_upgrade --ref deadbeef --yes; rc=$?
+assert_ne "s3 exit non-zero" "$rc" 0
+assert_untouched s3
+
+echo "== upgrade: detached HEAD leaves checkout untouched =="
+make_upgrade_sandbox s4; stamp_template
+"$REAL_GIT" -C "$APP" checkout -q --detach HEAD
+run_upgrade --ref "$HEAD_SHA" --yes; rc=$?
+assert_ne "s4 exit non-zero" "$rc" 0
+assert_untouched s4
+
+echo "== upgrade: lock held leaves checkout untouched =="
+make_upgrade_sandbox s5; stamp_template
+mkdir -p "$BKP"
+exec 9>"$BKP/.server-upgrade.lock"
+flock 9 || fail "s5 could not take lock"
+run_upgrade --ref "$HEAD_SHA" --yes; rc=$?
+exec 9>&-
+assert_ne "s5 exit non-zero" "$rc" 0
+assert_untouched s5
+
+echo "== upgrade: dry run changes nothing =="
+make_upgrade_sandbox s6; stamp_template
+run_upgrade --ref "$HEAD_SHA" --dry-run; rc=$?
+assert_eq "s6 exit 0" "$rc" 0
+assert_contains "s6 dry notice" "$SB/out.log" "a real run would preserve its password"
+assert_untouched s6
+
+echo "== upgrade: declined confirmation leaves checkout untouched =="
+make_upgrade_sandbox s7; stamp_template
+( PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="" SECRETVAULT_COMPOSE_MODE=bundled \
+    DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$SB" "n\n" "$SB/out.log" bash "$REPO_ROOT/upgrade-server.sh" --dir "$APP" --backup-dir "$BKP" --ref "$HEAD_SHA" ); rc=$?
+assert_ne "s7 exit non-zero" "$rc" 0
+assert_untouched s7
+
+echo "== upgrade: normal fast-forward path heals then applies =="
+make_upgrade_sandbox s8
+"$REAL_GIT" -C "$APP" clone -q --bare "$APP" "$SB/remote.git"
+printf '# Release 2\n' >> "$APP/README.md"
+"$REAL_GIT" -C "$APP" add README.md
+"$REAL_GIT" -C "$APP" commit -qm release2
+RELEASE_SHA="$("$REAL_GIT" -C "$APP" rev-parse HEAD)"
+"$REAL_GIT" -C "$APP" push -q "$SB/remote.git" main
+"$REAL_GIT" -C "$APP" reset -q --hard "$HEAD_SHA"
+stamp_template
+TEST_REMOTE="$SB/remote.git" run_upgrade --ref "$RELEASE_SHA" --yes; rc=$?
+assert_eq "s8 exit 0" "$rc" 0
+assert_eq "s8 HEAD advanced to release" "$("$REAL_GIT" -C "$APP" rev-parse HEAD)" "$RELEASE_SHA"
+assert_contains "s8 tracked template restored" "$APP/bundled/postgres-init.sql" "__SV_AUTHENTICATOR_PASSWORD__"
+assert_contains "s8 password persisted to .env" "$APP/.env" "SV_AUTHENTICATOR_PASSWORD='$STAMPED_PW'"
+assert_contains "s8 rendered carries password" "$APP/bundled/postgres-init.rendered.sql" "$STAMPED_PW"
+assert_contains "s8 heal reported" "$SB/out.log" "authenticator password preserved in .env"
+if find "$BKP" -name .env -print -quit | grep -q .; then pass "s8 backup taken before heal"; else fail "s8 backup taken before heal"; fi
+
+echo "== upgrade: .env password wins over stamped when both present =="
+make_upgrade_sandbox s9; stamp_template
+printf "SV_AUTHENTICATOR_PASSWORD='envpw123ABC'\n" >> "$APP/.env"
+run_upgrade --ref "$HEAD_SHA" --yes; rc=$?
+assert_eq "s9 exit 0" "$rc" 0
+assert_contains "s9 .env keeps its password" "$APP/.env" "SV_AUTHENTICATOR_PASSWORD='envpw123ABC'"
+assert_contains "s9 rendered uses .env password" "$APP/bundled/postgres-init.rendered.sql" "envpw123ABC"
+assert_not_contains "s9 rendered ignores stamped" "$APP/bundled/postgres-init.rendered.sql" "$STAMPED_PW"
+
+echo "== install: existing bundled .env renders init SQL on fast path =="
+SB="$WORK/i1"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$APP/bundled/postgres-init.sql"
+printf "SECRETVAULT_MASTER_KEY='abc123'\nPOSTGRES_PASSWORD='pgpw'\nPGRST_JWT_SECRET='jwt'\nSV_AUTHENTICATOR_PASSWORD='envpw123ABC'\n" > "$APP/.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" "n\n" "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_eq "i1 exit 0" "$rc" 0
+assert_file "i1 rendered file created" "$APP/bundled/postgres-init.rendered.sql"
+assert_contains "i1 rendered carries .env password" "$APP/bundled/postgres-init.rendered.sql" "envpw123ABC"
+assert_not_contains "i1 rendered has no placeholder" "$APP/bundled/postgres-init.rendered.sql" "__SV_AUTHENTICATOR_PASSWORD__"
+assert_mode_644 "i1 rendered readable by postgres user" "$APP/bundled/postgres-init.rendered.sql"
+assert_contains "i1 compose up uses bundled overlay" "$SB/docker.log" "docker-compose.bundled.yml"
+
+echo "== install: legacy stamped template supplies password on fast path =="
+SB="$WORK/i2"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/docker-compose.bundled.yml" "$APP/docker-compose.bundled.yml"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$APP/bundled/postgres-init.sql"
+sed -i "s/__SV_AUTHENTICATOR_PASSWORD__/$STAMPED_PW/" "$APP/bundled/postgres-init.sql"
+printf "SECRETVAULT_MASTER_KEY='abc123'\nPOSTGRES_PASSWORD='pgpw'\nPGRST_JWT_SECRET='jwt'\n" > "$APP/.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" "n\n" "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_eq "i2 exit 0" "$rc" 0
+assert_contains "i2 rendered carries stamped password" "$APP/bundled/postgres-init.rendered.sql" "$STAMPED_PW"
+assert_not_contains "i2 rendered has no placeholder" "$APP/bundled/postgres-init.rendered.sql" "__SV_AUTHENTICATOR_PASSWORD__"
+
+echo "== install: external .env fast path renders nothing =="
+SB="$WORK/i3"; APP="$SB/app"
+mkdir -p "$APP/bundled"
+cp "$REPO_ROOT/docker-compose.yml" "$APP/docker-compose.yml"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$APP/bundled/postgres-init.sql"
+printf "SECRETVAULT_MASTER_KEY='abc123'\nSECRETVAULT_DATABASE_URL='postgresql://u:p@db:5432/x'\n" > "$APP/.env"
+( PATH="$STUB_BIN:$PATH" DOCKER_STUB_LOG="$SB/docker.log" \
+    pty_run "$APP" "n\n" "$SB/out.log" bash "$REPO_ROOT/install-server.sh" ); rc=$?
+assert_eq "i3 exit 0" "$rc" 0
+assert_no_file "i3 no rendered file" "$APP/bundled/postgres-init.rendered.sql"
+assert_not_contains "i3 compose up without bundled overlay" "$SB/docker.log" "docker-compose.bundled.yml"
+
+echo ""
+echo "passed: $PASS_N  failed: $FAIL_N"
+[ "$FAIL_N" -eq 0 ]
