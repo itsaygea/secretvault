@@ -1,6 +1,6 @@
 {
   "name": "@secretvault/bridge",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -16,7 +16,7 @@
     "build": "npm run clean && tsc"
   },
   "dependencies": {
-    "@secretvault/client": "0.2.1"
+    "@secretvault/client": "0.3.0"
   },
   "devDependencies": {
     "typescript": "^7.1.2",
