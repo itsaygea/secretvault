@@ -84,8 +84,8 @@ SECRETVAULT_IMAGE=ghcr.io/itsaygea/secretvault:<published-image-tag>
 SECRETVAULT_DIGEST=sha256:<digest-from-the-published-image>
 ```
 
-This path requires a published version tag and digest. The repository has no
-tagged releases yet, so use Option A or C until a versioned image is published.
+Take the version tag and digest from the
+[latest release](https://github.com/itsaygea/secretvault/releases/latest).
 
 Then bring it up with the distribution overlay:
 
