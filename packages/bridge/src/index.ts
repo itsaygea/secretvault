@@ -33,7 +33,7 @@ export class SecretBridge extends SecretVaultClient {
       clientKey: config.linkingKey,
       fetch: config.fetch,
       timeoutMs: config.timeoutMs,
-      userAgent: config.userAgent ?? "SecretVaultBridge/0.2.0",
+      userAgent: config.userAgent ?? "SecretVaultBridge/0.2.1",
       allowInsecureHttp: config.allowInsecureHttp ?? true,
       useProxyAccessTokens: config.useProxyAccessTokens,
     });
