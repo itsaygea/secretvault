@@ -48,6 +48,8 @@ For full details, see the **[CLI & Terminal Manager Guide](cli.md)**.
 curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-client.sh | bash
 ```
 
+The URL fetches the script from `main`; by default it installs the latest GitHub Release (resolved to its immutable 40-char commit SHA) unless `--ref <40-char-commit-sha>` or `SECRETVAULT_RELEASE_TAG` is set.
+
 Automatically configures Antigravity IDE, Claude Code, Claude Desktop, OpenCode, Codex, and Cursor.
 
 For full details, see the **[MCP & Developer Tools Guide](mcp.md)**.

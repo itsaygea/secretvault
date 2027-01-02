@@ -8,6 +8,7 @@ import {
   extractInstalledCommit,
   handleUpdateCli,
   isImmutableCommitRef,
+  resolveUpdateCommit,
   shouldSkipUpdate,
 } from "./cli/update.js";
 import { refreshMcpLauncherPin } from "./cli/setup.js";
@@ -141,5 +142,166 @@ describe("CLI Auto-Updater (SV-AUD-007 / SV-AUD-012)", () => {
     expect(environment.SECRETVAULT_CLIENT_KEY).toBeUndefined();
     expect(environment.SECRETVAULT_MASTER_KEY).toBeUndefined();
     expect(environment.NPM_TOKEN).toBeUndefined();
+  });
+
+  it("resolves the latest GitHub Release through annotated tags to a commit SHA", async () => {
+    const tagObjSha = "1".repeat(40);
+    const commitSha = "2".repeat(40);
+    const previousRef = process.env.SECRETVAULT_UPDATE_REF;
+    delete process.env.SECRETVAULT_UPDATE_REF;
+    const seen: string[] = [];
+    const fakeFetch = (async (url: string | URL | Request) => {
+      const target = String(url);
+      seen.push(target);
+      if (target.endsWith("/releases/latest")) {
+        return new Response(JSON.stringify({ tag_name: "v0.2.0" }), { status: 200 });
+      }
+      if (target.endsWith("/git/ref/tags/v0.2.0")) {
+        return new Response(JSON.stringify({ object: { type: "tag", sha: tagObjSha } }), { status: 200 });
+      }
+      if (target.endsWith(`/git/tags/${tagObjSha}`)) {
+        return new Response(JSON.stringify({ object: { type: "commit", sha: commitSha } }), { status: 200 });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+    try {
+      expect(await resolveUpdateCommit(fakeFetch)).toBe(commitSha);
+    } finally {
+      if (previousRef !== undefined) process.env.SECRETVAULT_UPDATE_REF = previousRef;
+    }
+    expect(seen.some((u) => u.includes("commits/main"))).toBe(false);
+  });
+
+  it("fails clearly on rate limit without falling back to main", async () => {
+    const previousRef = process.env.SECRETVAULT_UPDATE_REF;
+    delete process.env.SECRETVAULT_UPDATE_REF;
+    const fakeFetch = (async () => new Response("rate limited", { status: 429 })) as typeof fetch;
+    try {
+      await expect(resolveUpdateCommit(fakeFetch)).rejects.toThrow(/rate limit/i);
+    } finally {
+      if (previousRef !== undefined) process.env.SECRETVAULT_UPDATE_REF = previousRef;
+    }
+  });
+
+  it("does nothing when the installed commit is already ahead of the latest release", async () => {
+    const releaseSha = "3".repeat(40);
+    const aheadSha = "4".repeat(40);
+    const home = await mkdtemp(join(tmpdir(), "secretvault-ahead-test-"));
+    const markerPath = join(home, ".local", "share", "secretvault-cli", "current-commit");
+    await mkdir(join(home, ".local", "share", "secretvault-cli"), { recursive: true });
+    await writeFile(markerPath, `${aheadSha}\n`, "utf8");
+    const previousRef = process.env.SECRETVAULT_UPDATE_REF;
+    delete process.env.SECRETVAULT_UPDATE_REF;
+    let installerRuns = 0;
+    const fakeFetch = (async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.endsWith("/releases/latest")) {
+        return new Response(JSON.stringify({ tag_name: "v0.2.0" }), { status: 200 });
+      }
+      if (target.endsWith("/git/ref/tags/v0.2.0")) {
+        return new Response(JSON.stringify({ object: { type: "commit", sha: releaseSha } }), { status: 200 });
+      }
+      if (target.endsWith(`/compare/${releaseSha}...${aheadSha}`)) {
+        return new Response(JSON.stringify({ status: "ahead" }), { status: 200 });
+      }
+      throw new Error(`unexpected URL: ${target}`);
+    }) as typeof fetch;
+    try {
+      await handleUpdateCli({
+        home,
+        fetchImpl: fakeFetch,
+        runInstaller: async () => {
+          installerRuns += 1;
+          return 0;
+        },
+      });
+      expect(installerRuns).toBe(0);
+      expect((await readFile(markerPath, "utf8")).trim()).toBe(aheadSha);
+    } finally {
+      if (previousRef !== undefined) process.env.SECRETVAULT_UPDATE_REF = previousRef;
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to update when compare status is diverged or missing", async () => {
+    const releaseSha = "5".repeat(40);
+    const installedSha = "6".repeat(40);
+    const home = await mkdtemp(join(tmpdir(), "secretvault-diverged-test-"));
+    const markerPath = join(home, ".local", "share", "secretvault-cli", "current-commit");
+    await mkdir(join(home, ".local", "share", "secretvault-cli"), { recursive: true });
+    await writeFile(markerPath, `${installedSha}\n`, "utf8");
+    const previousRef = process.env.SECRETVAULT_UPDATE_REF;
+    const previousExitCode = process.exitCode;
+    delete process.env.SECRETVAULT_UPDATE_REF;
+    try {
+      for (const body of [{ status: "diverged" }, {}]) {
+        process.exitCode = undefined;
+        let installerRuns = 0;
+        const fakeFetch = (async (url: string | URL | Request) => {
+          const target = String(url);
+          if (target.endsWith("/releases/latest")) {
+            return new Response(JSON.stringify({ tag_name: "v0.2.0" }), { status: 200 });
+          }
+          if (target.endsWith("/git/ref/tags/v0.2.0")) {
+            return new Response(JSON.stringify({ object: { type: "commit", sha: releaseSha } }), { status: 200 });
+          }
+          if (target.endsWith(`/compare/${releaseSha}...${installedSha}`)) {
+            return new Response(JSON.stringify(body), { status: 200 });
+          }
+          throw new Error(`unexpected URL: ${target}`);
+        }) as typeof fetch;
+        await handleUpdateCli({
+          home,
+          fetchImpl: fakeFetch,
+          runInstaller: async () => {
+            installerRuns += 1;
+            return 0;
+          },
+        });
+        expect(installerRuns).toBe(0);
+        expect(process.exitCode).toBe(1);
+        expect((await readFile(markerPath, "utf8")).trim()).toBe(installedSha);
+      }
+    } finally {
+      process.exitCode = previousExitCode;
+      if (previousRef !== undefined) process.env.SECRETVAULT_UPDATE_REF = previousRef;
+      await rm(home, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to update without SECRETVAULT_UPDATE_REF when installed commit is unknown", async () => {
+    const releaseSha = "7".repeat(40);
+    const home = await mkdtemp(join(tmpdir(), "secretvault-unknown-test-"));
+    const previousRef = process.env.SECRETVAULT_UPDATE_REF;
+    const previousExitCode = process.exitCode;
+    delete process.env.SECRETVAULT_UPDATE_REF;
+    process.exitCode = undefined;
+    let installerRuns = 0;
+    const fakeFetch = (async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.endsWith("/releases/latest")) {
+        return new Response(JSON.stringify({ tag_name: "v0.2.0" }), { status: 200 });
+      }
+      if (target.endsWith("/git/ref/tags/v0.2.0")) {
+        return new Response(JSON.stringify({ object: { type: "commit", sha: releaseSha } }), { status: 200 });
+      }
+      throw new Error(`unexpected URL: ${target}`);
+    }) as typeof fetch;
+    try {
+      await handleUpdateCli({
+        home,
+        fetchImpl: fakeFetch,
+        runInstaller: async () => {
+          installerRuns += 1;
+          return 0;
+        },
+      });
+      expect(installerRuns).toBe(0);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = previousExitCode;
+      if (previousRef !== undefined) process.env.SECRETVAULT_UPDATE_REF = previousRef;
+      await rm(home, { recursive: true, force: true });
+    }
   });
 });
