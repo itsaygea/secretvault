@@ -19,6 +19,7 @@ who already run that infrastructure.
 Before installing SecretVault, ensure you have:
 
 - **Docker** 20.10+ & **Docker Compose** v2.0+ installed on your host server.
+- **Git** (required by the automated installers; the no-git tarball download fallback has been removed).
 - **Database backend**: Either the bundled PostgreSQL stack (recommended for
   most users) or an existing Supabase/managed/shared/HA PostgreSQL instance.
   External backends additionally need:
@@ -46,6 +47,8 @@ Deploy SecretVault with interactive guided prompts for master keys, admin passwo
 ```bash
 curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-server.sh | bash
 ```
+
+To pin the installer to an exact commit instead of following `main`, pass `--ref <40-char-commit-sha>` (the same flag works with `install-client.sh` and `upgrade-server.sh`). Git is required.
 
 ---
 
@@ -119,6 +122,8 @@ Run the installer and choose backend **1) Bundled Local PostgreSQL**:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-server.sh | bash
 ```
+
+To pin the installer to an exact commit instead of following `main`, pass `--ref <40-char-commit-sha>` (the same flag works with `install-client.sh` and `upgrade-server.sh`). Git is required.
 
 In bundled mode the installer:
 

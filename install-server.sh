@@ -5,12 +5,10 @@
 # Supports 1-line execution:
 # curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-server.sh | bash
 #
-# Supply-chain hardening (SV-AUD-012): for a verified install, export
-#   SECRETVAULT_RELEASE_TAG=<git tag or 40-char commit SHA>
-#   SECRETVAULT_TARBALL_SHA256=<sha256 of the tag's source tarball>
-# The installer then clones that immutable ref (never mutable `main`) and
-# verifies the SHA-256 before building, failing closed on any mismatch.
-# Without both values it falls back to `main` and prints a warning.
+# Supply-chain hardening (SV-AUD-012): for an immutable install, pass
+#   --ref <40-char commit SHA>
+# or export SECRETVAULT_RELEASE_TAG=<40-char commit SHA>. Requires git.
+# Without either value it falls back to `main` and prints a warning.
 #
 # Offers a 1-click bundled backend (local postgres:16-alpine + PostgREST, zero
 # external infrastructure) alongside the existing external-PostgreSQL and
@@ -98,7 +96,7 @@ main() {
   RED="\033[1;31m"
   RESET="\033[0m"
 
-  VERSION="v0.1.8"
+  VERSION="v0.2.0"
 
   # Print Section Banner
   banner() {
@@ -109,38 +107,31 @@ main() {
     echo -e "${RESET}"
   }
 
-  # SV-AUD-012: fail-closed SHA-256 verification of a downloaded artifact.
-  # Usage: verify_sha256 <file> <expected-sha256>. Exits 1 on any mismatch,
-  # missing file, or absent tooling (sha256sum / shasum).
-  verify_sha256() {
-    local file="$1"
-    local expected="$2"
-    if [ -z "$expected" ]; then
-      echo -e "${RED}Integrity verification requested but no checksum was provided. Aborting (fail-closed).${RESET}" >&2
+  CLI_REF=""
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --ref)
+        [ "$#" -ge 2 ] || { echo -e "${RED}Error: --ref requires a 40-character commit SHA.${RESET}" >&2; exit 1; }
+        CLI_REF="$2"
+        shift 2
+        ;;
+      --help|-h)
+        echo "Usage: install-server.sh [--ref <40-char-commit-sha>]"
+        exit 0
+        ;;
+      *)
+        echo -e "${RED}Error: unknown option '$1' (use --help).${RESET}" >&2
+        exit 1
+        ;;
+    esac
+  done
+  if [ -n "$CLI_REF" ]; then
+    if [[ ! "$CLI_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      echo -e "${RED}Error: --ref must be an exact 40-character commit SHA; mutable refs are refused.${RESET}" >&2
       exit 1
     fi
-    if [ ! -f "$file" ]; then
-      echo -e "${RED}Integrity verification failed: ${file} not found. Aborting (fail-closed).${RESET}" >&2
-      exit 1
-    fi
-    local actual=""
-    if command -v sha256sum &>/dev/null; then
-      actual=$(sha256sum "$file" | awk '{print $1}')
-    elif command -v shasum &>/dev/null; then
-      actual=$(shasum -a 256 "$file" | awk '{print $1}')
-    else
-      echo -e "${RED}No sha256sum/shasum available to verify artifact integrity. Aborting (fail-closed).${RESET}" >&2
-      exit 1
-    fi
-    if [ "$actual" != "$expected" ]; then
-      echo -e "${RED}Integrity verification FAILED for ${file}.$RESET" >&2
-      echo -e "${RED}  expected: $expected${RESET}" >&2
-      echo -e "${RED}  actual:   $actual${RESET}" >&2
-      echo -e "${RED}The downloaded artifact does not match its published checksum. Aborting (fail-closed).${RESET}" >&2
-      exit 1
-    fi
-    echo -e "${GREEN}✓ Integrity verified (sha256 ${actual:0:16}…).${RESET}"
-  }
+    CLI_REF="$(printf '%s' "$CLI_REF" | tr '[:upper:]' '[:lower:]')"
+  fi
 
 # A value containing a single quote or ending in a backslash cannot be
 # written to .env in a form Docker Compose can parse (verified against
@@ -374,23 +365,20 @@ if ! command -v curl &>/dev/null; then
   exit 1
 fi
 
-echo -e "${GREEN}✓ All prerequisites met (Docker, Docker Compose, OpenSSL, curl).${RESET}\n"
+if ! command -v git &>/dev/null; then
+  echo -e "${RED}Error: git is required to install SecretVault. Install git and re-run.${RESET}" >&2
+  exit 1
+fi
+
+echo -e "${GREEN}✓ All prerequisites met (Docker, Docker Compose, OpenSSL, curl, git).${RESET}\n"
 
 # ------------------------------------------------------------------------------
 # 2. Repo Directory & Files Setup
 # ------------------------------------------------------------------------------
 REPO_URL="https://github.com/itsaygea/secretvault.git"
-# SV-AUD-012: prefer an immutable release ref (tag or commit SHA) over mutable
-# `main`. Both the ref and its published tarball checksum must be supplied for a
-# verified install; missing either falls back to `main` with a warning.
-RELEASE_REF="${SECRETVAULT_RELEASE_TAG:-main}"
-EXPECTED_SHA256="${SECRETVAULT_TARBALL_SHA256:-}"
-ARCHIVE_REF="$RELEASE_REF"
-# GitHub archive tarballs for a branch use refs/heads/<branch>; for a tag/SHA
-# the ref is used as-is. Normalize so a branch name still resolves.
-if [ "$RELEASE_REF" = "main" ]; then
-  ARCHIVE_REF="refs/heads/main"
-fi
+# SV-AUD-012: prefer an immutable 40-char commit SHA (--ref or
+# SECRETVAULT_RELEASE_TAG) over mutable `main`.
+RELEASE_REF="${CLI_REF:-${SECRETVAULT_RELEASE_TAG:-main}}"
 
 if [ ! -f "docker-compose.yml" ]; then
   echo -e "${YELLOW}Notice: docker-compose.yml not found in current directory (${PWD}).${RESET}"
@@ -399,33 +387,17 @@ if [ ! -f "docker-compose.yml" ]; then
   if [ ! -d "$INSTALL_DIR" ]; then
     echo "Creating directory '$INSTALL_DIR' and fetching SecretVault repository..."
     if [ "$RELEASE_REF" = "main" ]; then
-      echo -e "${YELLOW}WARNING (SV-AUD-012): SECRETVAULT_RELEASE_TAG not set — fetching mutable 'main'. Set SECRETVAULT_RELEASE_TAG and SECRETVAULT_TARBALL_SHA256 for a verified, immutable install.${RESET}"
-    else
+      echo -e "${YELLOW}WARNING (SV-AUD-012): --ref / SECRETVAULT_RELEASE_TAG not set — fetching mutable 'main'. Pass --ref <40-char-commit-sha> for an immutable install.${RESET}"
+      git clone --depth 1 --branch "$RELEASE_REF" "$REPO_URL" "$INSTALL_DIR"
+    elif [[ "$RELEASE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      RELEASE_REF="$(printf '%s' "$RELEASE_REF" | tr '[:upper:]' '[:lower:]')"
       echo -e "${GREEN}Fetching immutable release ref '${RELEASE_REF}'.${RESET}"
-    fi
-    if command -v git &>/dev/null; then
-      # --branch works for a tag or branch name; a 40-char commit SHA requires
-      # a shallow clone + checkout instead.
-      if printf '%s' "$RELEASE_REF" | grep -Eq '^[0-9a-f]{40}$'; then
-        git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
-        git -C "$INSTALL_DIR" fetch --depth 1 origin "$RELEASE_REF"
-        git -C "$INSTALL_DIR" checkout "$RELEASE_REF"
-      else
-        git clone --depth 1 --branch "$RELEASE_REF" "$REPO_URL" "$INSTALL_DIR"
-      fi
+      git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+      git -C "$INSTALL_DIR" fetch --depth 1 origin "$RELEASE_REF"
+      git -C "$INSTALL_DIR" checkout "$RELEASE_REF"
     else
-      mkdir -p "$INSTALL_DIR"
-      TARBALL="$(mktemp)"
-      trap 'rm -f "$TARBALL"' EXIT
-      curl -fsSL "https://github.com/itsaygea/secretvault/archive/${ARCHIVE_REF}.tar.gz" -o "$TARBALL"
-      if [ -n "$EXPECTED_SHA256" ]; then
-        verify_sha256 "$TARBALL" "$EXPECTED_SHA256"
-      elif [ "$RELEASE_REF" != "main" ]; then
-        echo -e "${RED}Immutable ref '${RELEASE_REF}' requested without SECRETVAULT_TARBALL_SHA256 — refusing to install unverified. Aborting (fail-closed).${RESET}" >&2
-        exit 1
-      fi
-      tar -xz -C "$INSTALL_DIR" --strip-components=1 -f "$TARBALL"
-      rm -f "$TARBALL"
+      echo -e "${RED}Error: release ref '${RELEASE_REF}' must be an exact 40-character commit SHA; mutable refs are refused.${RESET}" >&2
+      exit 1
     fi
   fi
   cd "$INSTALL_DIR"

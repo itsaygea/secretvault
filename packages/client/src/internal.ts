@@ -142,7 +142,7 @@ export class SecretVaultTransport {
     // Bounded by default so a hung server cannot hang callers forever;
     // pass an explicit timeoutMs (or a caller AbortSignal) to override.
     this.timeoutMs = options.timeoutMs ?? 30_000;
-    this.userAgent = options.userAgent ?? "SecretVaultClient/0.1.0";
+    this.userAgent = options.userAgent ?? "SecretVaultClient/0.2.0";
   }
 
   url(path: string): string {

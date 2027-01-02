@@ -6,7 +6,7 @@ const root = resolve(import.meta.dirname, "..", "..", "..");
 const server = readFileSync(resolve(root, "install-server.sh"), "utf8");
 const client = readFileSync(resolve(root, "install-client.sh"), "utf8");
 
-// SV-AUD-012: installers must be fail-closed and verify immutable artifacts.
+// SV-AUD-012: installers must be fail-closed, require git, and pin commits with --ref.
 describe.each([
   ["install-server.sh", server],
   ["install-client.sh", client],
@@ -15,25 +15,21 @@ describe.each([
     expect(text).toMatch(/set\s+-euo\s+pipefail/);
   });
 
-  it("defines a fail-closed verify_sha256 helper", () => {
-    expect(text).toMatch(/verify_sha256\s*\(\)/);
-    // The helper must abort on mismatch, not warn-and-continue.
-    const fn = text.split("verify_sha256()")[1] ?? "";
-    expect(fn).toMatch(/exit\s+1/);
-    expect(fn).toMatch(/Integrity verification FAILED/);
+  it("requires git with a clear message and drops the tarball download path", () => {
+    expect(text).toMatch(/command -v git/);
+    expect(text).toMatch(/git is required/i);
+    expect(text).not.toMatch(/SECRETVAULT_TARBALL_SHA256/);
+    expect(text).not.toMatch(/\.tar\.gz/);
   });
 
-  it("supports an immutable release ref (SECRETVAULT_RELEASE_TAG)", () => {
+  it("supports an immutable 40-char commit ref via --ref and SECRETVAULT_RELEASE_TAG", () => {
+    expect(text).toMatch(/--ref\)/);
     expect(text).toMatch(/SECRETVAULT_RELEASE_TAG/);
-    expect(text).toMatch(/SECRETVAULT_TARBALL_SHA256/);
+    expect(text).toMatch(/\[0-9a-fA-F\]\{40\}/);
   });
 
-  it("clones a pinned ref with --branch/--checkout rather than unconditionally mutable main", () => {
-    expect(text).toMatch(/--branch "\$RELEASE_REF"/);
-  });
-
-  it("refuses an immutable ref when no checksum is supplied (fail-closed)", () => {
-    expect(text).toMatch(/without SECRETVAULT_TARBALL_SHA256 .* fail-closed|requested without SECRETVAULT_TARBALL_SHA256 .* Aborting/s);
+  it("refuses mutable non-main release refs (fail-closed)", () => {
+    expect(text).toMatch(/must be an exact 40-character commit SHA; mutable refs are refused/);
   });
 });
 
@@ -72,15 +68,7 @@ describe("install-client.sh PATH registration", () => {
   });
 });
 
-describe("SV-AUD-012 mutable-branch URL containment", () => {
-  // When a release tag is set, the mutable main tarball URL is only reached via
-  // the RELEASE_REF=main branch. The archive URL must be parameterized through
-  // ARCHIVE_REF, not hardcoded into the execute path for tagged installs.
-  it("parameterizes the archive URL through ARCHIVE_REF", () => {
-    expect(server).toMatch(/\$\{ARCHIVE_REF\}\.tar\.gz/);
-    expect(client).toMatch(/\$\{ARCHIVE_REF\}\.tar\.gz/);
-  });
-
+describe("SV-AUD-012 mutable-branch warning", () => {
   it("prints a warning when falling back to mutable main", () => {
     expect(server).toMatch(/fetching mutable 'main'/i);
     expect(client).toMatch(/fetching mutable 'main'/i);

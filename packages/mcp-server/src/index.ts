@@ -73,7 +73,7 @@ Options:
 }
 
 if (arg === "--version" || arg === "-v") {
-  console.log("0.1.0");
+  console.log(SERVER_VERSION);
   process.exit(0);
 }
 
@@ -458,7 +458,7 @@ function clampInt(raw: string | undefined, min: number, max: number, fallback: n
 function createMcpServer(principal: Principal) {
   const server = new McpServer({
     name: "secretvault",
-    version: "0.1.0",
+    version: SERVER_VERSION,
   });
   registerAllTools(server, supabase, masterKey, principal);
   return server;

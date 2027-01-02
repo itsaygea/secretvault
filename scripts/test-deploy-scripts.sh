@@ -1085,6 +1085,25 @@ assert_ne "f6 abort at egress confirmation exits non-zero" "$rc" 0
 assert_no_file "f6 nothing rendered before confirmation" "$APP/bundled/postgres-init.rendered.sql"
 if cmp -s "$SB/original.env" "$APP/.env"; then pass "f6 .env unchanged after abort"; else fail "f6 .env unchanged after abort"; fi
 
+echo "== installers: --ref rejects mutable refs and missing git fails clearly =="
+SB="$WORK/r1"; mkdir -p "$SB/nogit"
+for tool in docker openssl curl node npx grep tr printf; do
+  t="$(command -v "$tool" 2>/dev/null || true)"
+  [ -n "$t" ] && ln -sfn "$t" "$SB/nogit/$tool"
+done
+bash "$REPO_ROOT/install-server.sh" --ref main > "$SB/srv-ref.log" 2>&1; rc=$?
+assert_ne "r1 install-server rejects --ref main" "$rc" 0
+assert_contains "r1 install-server --ref error" "$SB/srv-ref.log" "40-character commit SHA"
+bash "$REPO_ROOT/install-client.sh" --ref v0.2.0 > "$SB/cli-ref.log" 2>&1; rc=$?
+assert_ne "r2 install-client rejects --ref tag" "$rc" 0
+assert_contains "r2 install-client --ref error" "$SB/cli-ref.log" "40-character commit SHA"
+env -i HOME="$SB" PATH="$SB/nogit" "$(command -v bash)" "$REPO_ROOT/install-server.sh" > "$SB/srv-nogit.log" 2>&1; rc=$?
+assert_ne "r3 install-server fails without git" "$rc" 0
+assert_contains "r3 install-server missing git message" "$SB/srv-nogit.log" "git is required"
+env -i HOME="$SB" PATH="$SB/nogit" "$(command -v bash)" "$REPO_ROOT/install-client.sh" > "$SB/cli-nogit.log" 2>&1; rc=$?
+assert_ne "r4 install-client fails without git" "$rc" 0
+assert_contains "r4 install-client missing git message" "$SB/cli-nogit.log" "git is required"
+
 echo ""
 echo "passed: $PASS_N  failed: $FAIL_N"
 [ "$FAIL_N" -eq 0 ]

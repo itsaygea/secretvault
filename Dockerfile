@@ -48,6 +48,7 @@ ENV NODE_ENV=production \
 
 # Keep only the production dependency tree and the server/shared artifacts.
 # The workspace symlink for @secretvault/shared resolves to the copied package.
+COPY --from=build --chown=node:node /app/package.json ./package.json
 COPY --from=build --chown=node:node /app/node_modules/ ./node_modules/
 COPY --from=build --chown=node:node /app/packages/mcp-server/package.json packages/mcp-server/
 COPY --from=build --chown=node:node /app/packages/mcp-server/dist/ packages/mcp-server/dist/

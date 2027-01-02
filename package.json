@@ -1,6 +1,6 @@
 {
   "name": "secretvault",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "private": true,
   "engines": {
@@ -21,6 +21,7 @@
     "check:build-reproducibility": "node scripts/check-build-reproducibility.mjs",
     "check:schema-drift": "node scripts/check-schema-drift.mjs",
     "check:openapi-drift": "node scripts/check-openapi-drift.mjs",
+    "check:version-drift": "node scripts/check-version-drift.mjs",
     "prepare": "npm run build",
     "dev:mcp": "tsx packages/mcp-server/src/index.ts",
     "deploy": "bash scripts/deploy.sh",

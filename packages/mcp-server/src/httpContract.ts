@@ -1,8 +1,13 @@
 import crypto from "node:crypto";
+import { readFileSync } from "node:fs";
 import type { IncomingMessage, OutgoingHttpHeaders, ServerResponse } from "node:http";
 
+const rootPackage = JSON.parse(
+  readFileSync(new URL("../../../package.json", import.meta.url), "utf8"),
+) as { version: string };
+
 export const API_VERSION = "v1";
-export const SERVER_VERSION = "0.1.0";
+export const SERVER_VERSION = rootPackage.version;
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
