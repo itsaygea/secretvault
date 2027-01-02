@@ -12,8 +12,8 @@
   },
   "files": ["dist", "!dist/**/*.test.*", "!dist/**/*.test.*.map"],
   "dependencies": {
-    "@secretvault/admin": "0.2.0",
-    "@secretvault/client": "0.2.0"
+    "@secretvault/admin": "0.2.1",
+    "@secretvault/client": "0.2.1"
   },
   "scripts": {
     "clean": "rm -rf dist",

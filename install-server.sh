@@ -97,7 +97,7 @@ main() {
   RED="\033[1;31m"
   RESET="\033[0m"
 
-  VERSION="v0.2.0"
+  VERSION="v0.2.1"
 
   # Print Section Banner
   banner() {
