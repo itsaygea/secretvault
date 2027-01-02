@@ -16,6 +16,11 @@
 #   bash upgrade-server.sh
 #   bash upgrade-server.sh --yes --dir /opt/secretvault
 #   SECRETVAULT_UPDATE_REF=<40-char-commit> bash upgrade-server.sh --yes
+# One command against an older checkout (heals legacy installs in-place):
+#   curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/upgrade-server.sh \
+#     | bash -s -- --dir /opt/secretvault --yes
+# (Omit --yes to confirm at the terminal prompt; the release commit is
+# resolved first and the shared helper is fetched from that same commit.)
 #
 # Registry-image deployments are intentionally refused. Use the registry-image
 # procedure in docs/upgrade.md because an application commit cannot safely be
@@ -25,12 +30,79 @@
 set -euo pipefail
 umask 077
 
+# Locate this script for helper lookup. Empty when piped (curl | bash -s),
+# where BASH_SOURCE does not name a real file.
+SV_SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+case "$SV_SCRIPT_PATH" in
+  /*) ;;
+  */*)
+    _sv_dir="$(cd -- "$(dirname -- "$SV_SCRIPT_PATH")" 2>/dev/null && pwd)" || _sv_dir=""
+    if [ -n "${_sv_dir:-}" ]; then SV_SCRIPT_PATH="$_sv_dir/$(basename -- "$SV_SCRIPT_PATH")"; else SV_SCRIPT_PATH=""; fi
+    ;;
+  *)
+    if [ -n "$SV_SCRIPT_PATH" ] && [ -f "$PWD/$SV_SCRIPT_PATH" ]; then SV_SCRIPT_PATH="$PWD/$SV_SCRIPT_PATH"; else SV_SCRIPT_PATH=""; fi
+    ;;
+esac
+unset _sv_dir
+
+# Load scripts/deploy-common.sh, shared with install-server.sh. A local copy
+# is trusted only when this script is a file in its own clean Git checkout and
+# the helper is tracked, unmodified, in that same checkout. Piped runs and
+# copied scripts always fetch the helper from the resolved release commit ($2),
+# never from the caller's current directory or a mutable branch. A failed or
+# partial fetch returns 1 before anything is sourced; callers die before
+# changing files. SECRETVAULT_RAW_BASE_URL overrides the raw-content base
+# (mirrors/tests). The helper reads .env by parsing, never eval or source .env.
+load_deploy_common() {
+  local checkout_dir="${1:-$PWD}" ref="${2:-main}" dir="" tmp="" top="" top_real="" dir_real=""
+  local raw_base="${SECRETVAULT_RAW_BASE_URL:-https://raw.githubusercontent.com/itsaygea/secretvault}"
+  # A local helper is trusted only when this script is a real file inside its
+  # own clean Git checkout and the helper is tracked, unmodified, in that same
+  # checkout. Piped runs (and copied scripts) always fetch the helper from the
+  # resolved release commit.
+  if [ -n "$SV_SCRIPT_PATH" ] && [ -f "$SV_SCRIPT_PATH" ] && [ ! -L "$SV_SCRIPT_PATH" ]; then
+    dir="$(dirname -- "$SV_SCRIPT_PATH")"
+    if [ -f "$dir/scripts/deploy-common.sh" ] && [ ! -L "$dir/scripts/deploy-common.sh" ]; then
+      top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || true)"
+      if [ -n "$top" ] && [ -d "$top" ]; then
+        top_real="$(cd -- "$top" 2>/dev/null && pwd -P || true)"
+        dir_real="$(cd -- "$dir" 2>/dev/null && pwd -P || true)"
+        local script_name=""
+        script_name="$(basename -- "$SV_SCRIPT_PATH")"
+        if [ -n "$top_real" ] && [ "$top_real" = "$dir_real" ] && \
+           git -C "$dir" rev-parse --verify HEAD >/dev/null 2>&1 && \
+           git -C "$dir" ls-files --error-unmatch -- "$script_name" scripts/deploy-common.sh >/dev/null 2>&1 && \
+           git -C "$dir" diff --quiet HEAD -- "$script_name" scripts/deploy-common.sh 2>/dev/null; then
+          . "$dir/scripts/deploy-common.sh"
+          return 0
+        fi
+      fi
+    fi
+  fi
+  case "$ref" in *[!A-Za-z0-9._/-]*|*..*|/*|-*) return 1 ;; esac
+  command -v curl >/dev/null 2>&1 || return 1
+  tmp="$(mktemp)" || return 1
+  curl -fsSL "${raw_base}/${ref}/scripts/deploy-common.sh" -o "$tmp" || { rm -f "$tmp"; return 1; }
+  if ! bash -n "$tmp" 2>/dev/null || [ ! -s "$tmp" ] || \
+     ! grep -q '^sv_env_value()' "$tmp" || ! grep -q '^sv_env_is_bundled()' "$tmp" || \
+     ! grep -q '^sv_render_bundled_init()' "$tmp"; then
+    echo "Error: fetched scripts/deploy-common.sh at ref '${ref}' is missing or incomplete; refusing to continue." >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  . "$tmp"
+  rm -f "$tmp"
+  return 0
+}
+
 readonly UPDATE_REPOSITORY="itsaygea/secretvault"
 readonly UPDATE_REPOSITORY_URL="https://github.com/${UPDATE_REPOSITORY}.git"
-readonly UPDATE_API_URL="https://api.github.com/repos/${UPDATE_REPOSITORY}/commits/main"
+UPDATE_API_URL="${SECRETVAULT_UPDATE_API_URL:-https://api.github.com/repos/${UPDATE_REPOSITORY}/commits/main}"
 readonly COMMIT_SHA_RE='^[0-9a-fA-F]{40}$'
 
 APP_DIR="${SECRETVAULT_SERVER_DIR:-${SECRETVAULT_DEPLOY_DIR:-$PWD}}"
+DIR_EXPLICIT=false
+if [ -n "${SECRETVAULT_SERVER_DIR:-}${SECRETVAULT_DEPLOY_DIR:-}" ]; then DIR_EXPLICIT=true; fi
 RELEASE_REF="${SECRETVAULT_UPDATE_REF:-${SECRETVAULT_RELEASE_TAG:-}}"
 BACKUP_ROOT="${SECRETVAULT_BACKUP_DIR:-}"
 COMPOSE_MODE="${SECRETVAULT_COMPOSE_MODE:-auto}"
@@ -89,9 +161,12 @@ Environment:
   SECRETVAULT_UPDATE_REF       Exact 40-character commit SHA
   SECRETVAULT_COMPOSE_MODE     auto, external, bundled, caddy, bundled-caddy, or dist
   SECRETVAULT_BACKUP_DIR       Backup root override
+  SECRETVAULT_RAW_BASE_URL     Raw-content base for the helper fetch (mirrors)
 
 The updater requires a Git checkout and never prints .env or database values.
 Registry-image deployments must use the registry upgrade procedure instead.
+Run with no --dir at a terminal (e.g. curl … | bash) to pick the install
+interactively; unattended runs pass --dir and --yes.
 USAGE
 }
 
@@ -101,6 +176,7 @@ parse_args() {
       --dir)
         [ "$#" -ge 2 ] || die "--dir requires a path"
         APP_DIR="$2"
+        DIR_EXPLICIT=true
         shift 2
         ;;
       --ref)
@@ -136,6 +212,28 @@ require_command() {
   command -v "$1" >/dev/null 2>&1 || die "required command '$1' was not found"
 }
 
+canonicalize_path() {
+  local path="$1"
+  if command -v realpath >/dev/null 2>&1 && realpath -m / >/dev/null 2>&1; then
+    realpath -m -- "$path"
+    return 0
+  fi
+  case "$path" in /*) ;; *) path="$PWD/$path" ;; esac
+  local part="" out="" old_ifs="$IFS"
+  local -a stack=()
+  IFS='/'
+  for part in $path; do
+    case "$part" in
+      ''|.) ;;
+      ..) [ "${#stack[@]}" -gt 0 ] && unset 'stack[${#stack[@]}-1]' ;;
+      *) stack+=("$part") ;;
+    esac
+  done
+  IFS="$old_ifs"
+  for part in "${stack[@]}"; do out="$out/$part"; done
+  printf '%s' "${out:-/}"
+}
+
 validate_app_dir() {
   [ -n "$APP_DIR" ] || die "deployment directory cannot be empty"
   case "$APP_DIR" in
@@ -144,16 +242,25 @@ validate_app_dir() {
       ;;
   esac
   [ -d "$APP_DIR" ] || die "deployment directory does not exist: $APP_DIR"
+  if [ ! -r "$APP_DIR" ] || [ ! -x "$APP_DIR" ]; then
+    die "deployment directory is unreadable (permission denied): $APP_DIR"
+  fi
   APP_DIR="$(cd -- "$APP_DIR" && pwd -P)"
   ENV_FILE="$APP_DIR/.env"
   [ -f "$APP_DIR/docker-compose.yml" ] || die "docker-compose.yml was not found in $APP_DIR"
   [ -f "$ENV_FILE" ] || die ".env was not found in $APP_DIR"
+  if [ ! -r "$APP_DIR/docker-compose.yml" ] || [ ! -r "$ENV_FILE" ]; then
+    die "deployment directory is unreadable (permission denied): $APP_DIR"
+  fi
   [ ! -L "$ENV_FILE" ] || die ".env must not be a symbolic link"
 
   if [ -z "$BACKUP_ROOT" ]; then
     BACKUP_ROOT="${APP_DIR}-backups"
   fi
+  BACKUP_ROOT="$(canonicalize_path "$BACKUP_ROOT")" || \
+    die "could not resolve backup directory: $BACKUP_ROOT"
   BACKUP_ROOT="${BACKUP_ROOT%/}"
+  [ -n "$BACKUP_ROOT" ] || BACKUP_ROOT="/"
   case "$BACKUP_ROOT" in
     /|/root|/home|/var|/opt|/tmp)
       die "refusing to use a broad directory as the backup root: $BACKUP_ROOT"
@@ -166,23 +273,141 @@ validate_app_dir() {
   esac
 }
 
-read_env_value() {
-  local key="$1"
-  local line=""
-  local value=""
+# --- interactive install discovery (plain `curl … | bash`, no --dir) -------
+# Reads only /dev/tty; never writes. Candidates: current directory, the
+# working dir of the running secretvault-mcp/postgres containers (Compose
+# labels), then common install locations. A candidate must be a readable
+# directory holding both docker-compose.yml and .env, with a SecretVault
+# service and settings (not an unrelated Compose project). Never guesses
+# between several installs: a default is offered only for the current
+# directory or a sole candidate.
 
-  line="$(awk -v wanted="${key}=" 'index($0, wanted) == 1 { line = $0 } END { print line }' "$ENV_FILE")"
-  [ -n "$line" ] || return 1
-  value="${line#*=}"
+tty_available() { (exec < /dev/tty) 2>/dev/null; }
 
-  # install-server.sh writes single-quoted values. Strip only a matching pair;
-  # never eval or source .env because it contains credential material.
-  if [[ "$value" == \'*\' ]]; then
-    value="${value:1:${#value}-2}"
-  elif [[ "$value" == \"*\" ]]; then
-    value="${value:1:${#value}-2}"
+install_dir_issue() {
+  local d="$1" env_name=".env"
+  [ -e "$d" ] || { printf '%s' "does not exist"; return 0; }
+  [ -d "$d" ] || { printf '%s' "is not a directory"; return 0; }
+  if [ ! -r "$d" ] || [ ! -x "$d" ]; then
+    printf '%s' "is unreadable (permission denied)"; return 0
   fi
-  printf '%s' "$value"
+  [ -f "$d/docker-compose.yml" ] || { printf '%s' "docker-compose.yml was not found"; return 0; }
+  [ -f "$d/$env_name" ] || { printf '%s' "$env_name was not found"; return 0; }
+  if [ ! -r "$d/docker-compose.yml" ] || [ ! -r "$d/$env_name" ]; then
+    printf '%s' "is unreadable (permission denied)"; return 0
+  fi
+  if ! grep -Eq '^[[:space:]]+secretvault-mcp:[[:space:]]*$' "$d/docker-compose.yml"; then
+    printf '%s' "is not a SecretVault install"; return 0
+  fi
+  # Require a non-empty master key value: a checkout whose .env has only
+  # empty key lines (SECRETVAULT_MASTER_KEY= or ='') is not an install.
+  if ! grep -Eq "^[[:space:]]*(export[[:space:]]+)?SECRETVAULT_(MASTER_KEY|MASTER_KEY_FILE)=([^[:space:]'\"]|'[^']|\"[^\"])" "$d/$env_name"; then
+    printf '%s' "is not a SecretVault install"; return 0
+  fi
+}
+
+discover_candidates() {
+  CANDIDATES=()
+  UNREADABLE_CANDIDATES=()
+  local d="" known=""
+  _add_candidate() {
+    d="$1"
+    [ -n "$d" ] && [ -d "$d" ] || return 0
+    local canon="" issue=""
+    canon="$(cd -- "$d" 2>/dev/null && pwd -P || true)"
+    [ -n "$canon" ] || canon="$d"
+    issue="$(install_dir_issue "$canon")"
+    if [ -z "$issue" ]; then
+      for known in "${CANDIDATES[@]:-}"; do [ "$known" = "$canon" ] && return 0; done
+      CANDIDATES+=("$canon")
+    elif [ "$issue" = "is unreadable (permission denied)" ]; then
+      for known in "${UNREADABLE_CANDIDATES[@]:-}"; do [ "$known" = "$canon" ] && return 0; done
+      UNREADABLE_CANDIDATES+=("$canon")
+    fi
+  }
+  _add_candidate "$PWD"
+  _add_candidate "$PWD/secretvault"
+  if command -v docker >/dev/null 2>&1; then
+    for _c in secretvault-mcp secretvault-postgres; do
+      d="$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' "$_c" 2>/dev/null || true)"
+      _add_candidate "$d"
+    done
+  fi
+  _add_candidate "/opt/secretvault"
+  _add_candidate "/srv/secretvault"
+  [ -n "${HOME:-}" ] && _add_candidate "$HOME/secretvault"
+}
+
+resolve_picked_path() {
+  local input="$1" canon="" issue=""
+  [ -n "$input" ] || return 1
+  if [ -d "$input" ]; then
+    canon="$(cd -- "$input" 2>/dev/null && pwd -P || true)"
+    [ -n "$canon" ] || canon="$input"
+  else
+    canon="$input"
+  fi
+  issue="$(install_dir_issue "$canon")"
+  if [ -n "$issue" ]; then
+    echo "Cannot use '$input': $issue. Please try another path." >&2
+    return 1
+  fi
+  APP_DIR="$canon"
+  return 0
+}
+
+pick_interactive_dir() {
+  local default_idx="" answer="" i=1
+  notice "SecretVault server updater"
+  discover_candidates
+  if [ "${#UNREADABLE_CANDIDATES[@]}" -gt 0 ]; then
+    echo "Unreadable SecretVault install location(s) detected:"
+    for d in "${UNREADABLE_CANDIDATES[@]}"; do
+      printf '  %s — unreadable (permission denied)\n' "$d"
+    done
+    echo "Re-run as the user that owns the install (or with sufficient permissions) to upgrade it."
+  fi
+  if [ "${#CANDIDATES[@]}" -eq 0 ]; then
+    echo "No existing SecretVault install was detected (looked in the current directory, running containers, and common locations)."
+    while true; do
+      read -r -p "Enter the path to your SecretVault install (or q to quit): " answer < /dev/tty || die "update cancelled; nothing was changed"
+      case "$answer" in ""|q|Q) die "update cancelled; nothing was changed" ;; esac
+      if resolve_picked_path "$answer"; then return 0; fi
+    done
+  fi
+  echo "Existing SecretVault install(s) found:"
+  for d in "${CANDIDATES[@]}"; do
+    local mode="external PostgreSQL" cur=""
+    sv_env_is_bundled "$d/.env" && mode="bundled PostgreSQL"
+    cur="$(git -C "$d" rev-parse --short HEAD 2>/dev/null || echo 'not a git checkout')"
+    printf '  %s) %s\n     database: %s | current: %s\n' "$i" "$d" "$mode" "$cur"
+    i=$((i + 1))
+  done
+  echo "     target release: ${RELEASE_REF:0:12}…"
+  if [ "${CANDIDATES[0]}" = "$PWD" ] || [ "${#CANDIDATES[@]}" -eq 1 ]; then default_idx=1; fi
+  while true; do
+    if [ -n "$default_idx" ]; then
+      read -r -p "Select an install [1-${#CANDIDATES[@]}] (default $default_idx), type a path, or q to quit: " answer < /dev/tty || die "update cancelled; nothing was changed"
+    else
+      read -r -p "Select an install [1-${#CANDIDATES[@]}], type a path, or q to quit: " answer < /dev/tty || die "update cancelled; nothing was changed"
+    fi
+    case "$answer" in
+      q|Q) die "update cancelled; nothing was changed" ;;
+      "")
+        [ -n "$default_idx" ] || { echo "Please pick a number or type a path — several installs exist, so nothing is preselected."; continue; }
+        APP_DIR="${CANDIDATES[$((default_idx - 1))]}"; return 0 ;;
+      *)
+        if [[ "$answer" =~ ^[0-9]+$ ]]; then
+          if [ "$answer" -ge 1 ] && [ "$answer" -le "${#CANDIDATES[@]}" ]; then
+            APP_DIR="${CANDIDATES[$((answer - 1))]}"; return 0
+          fi
+          echo "Please enter a number between 1 and ${#CANDIDATES[@]}, a path, or q."
+        else
+          if resolve_picked_path "$answer"; then return 0; fi
+        fi
+        ;;
+    esac
+  done
 }
 
 validate_commit() {
@@ -192,8 +417,9 @@ validate_commit() {
 resolve_release_ref() {
   if [ -z "$RELEASE_REF" ]; then
     require_command curl
-    local payload=""
-    payload="$(curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+    local payload="" proto='=https'
+    case "$UPDATE_API_URL" in https://*) ;; *) proto='=http' ;; esac
+    payload="$(curl --fail --silent --show-error --location --proto "$proto" --tlsv1.2 \
       --max-time 30 -H 'Accept: application/vnd.github+json' \
       -H 'User-Agent: secretvault-server-updater' "$UPDATE_API_URL")"
     RELEASE_REF="$(printf '%s' "$payload" \
@@ -220,16 +446,25 @@ compose() {
 }
 
 detect_compose_mode() {
-  local labels=""
-  labels="$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.config_files" }}' \
+  local labels="" label_dir="" label_dir_real=""
+  # Ignore containers named secretvault-mcp from another Compose project:
+  # only trust Compose labels whose working_dir is the selected install.
+  label_dir="$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.working_dir" }}' \
     secretvault-mcp 2>/dev/null || true)"
+  if [ -n "$label_dir" ]; then
+    label_dir_real="$(cd -- "$label_dir" 2>/dev/null && pwd -P || printf '%s' "$label_dir")"
+    if [ "$label_dir_real" = "$APP_DIR" ]; then
+      labels="$(docker inspect --format '{{ index .Config.Labels "com.docker.compose.project.config_files" }}' \
+        secretvault-mcp 2>/dev/null || true)"
+    fi
+  fi
 
   if [ "$COMPOSE_MODE" = "auto" ]; then
     USE_BUNDLED=false
     USE_CADDY=false
     USE_DIST=false
     if [[ "$labels" == *docker-compose.bundled.yml* ]] || \
-       { [ -z "$labels" ] && grep -Eq '^POSTGRES_PASSWORD=.+' "$ENV_FILE" && grep -Eq '^PGRST_JWT_SECRET=.+' "$ENV_FILE"; }; then
+       { [ -z "$labels" ] && sv_env_is_bundled "$ENV_FILE"; }; then
       USE_BUNDLED=true
     fi
     [[ "$labels" == *docker-compose.caddy.yml* ]] && USE_CADDY=true
@@ -256,6 +491,92 @@ detect_compose_mode() {
     [ -f "$APP_DIR/docker-compose.caddy.yml" ] || die "Caddy Compose overlay is missing"
     COMPOSE_FILES+=(-f "$APP_DIR/docker-compose.caddy.yml")
   fi
+}
+
+check_backup_tools() {
+  # External/shared/HA backups run host pg_dump/pg_dumpall against
+  # SECRETVAULT_DATABASE_URL. Check before any backup, fetch, or deploy work
+  # so a missing tool fails fast instead of mid-upgrade. Bundled mode dumps
+  # inside the postgres container, so host tools are not required there.
+  if [ "$USE_BUNDLED" = false ]; then
+    require_command pg_dump
+    require_command pg_dumpall
+  fi
+}
+
+render_bundled_init_sql() {
+  # Render the untracked init SQL the bundled postgres container mounts on
+  # first boot, from the tracked template + the preserved password (shared
+  # helper). A missing password warns instead of failing the upgrade: an
+  # existing volume already has its roles, so the render only matters for a
+  # fresh volume, where Compose will surface the problem loudly.
+  [ "$USE_BUNDLED" = true ] || return 0
+  [ -f "$APP_DIR/bundled/postgres-init.sql" ] || return 0
+  if ! sv_render_bundled_init "$APP_DIR"; then
+    warn "no SV_AUTHENTICATOR_PASSWORD found; leaving bundled/postgres-init.rendered.sql untouched"
+  fi
+}
+
+heal_legacy_bundled_init() {
+  # Installs made before the installer stopped editing tracked files have a
+  # stamped password in bundled/postgres-init.sql, which makes the checkout
+  # look dirty and blocks the update. main() calls this only after ref
+  # validation, detached/staged checks, the lock, and confirmation. It
+  # restores the tracked template only when the stamped password line is
+  # the sole difference from HEAD; any other local change stops the update.
+  [ "$USE_BUNDLED" = true ] || return 0
+  [ -f "$APP_DIR/bundled/postgres-init.sql" ] || return 0
+  git -C "$APP_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || return 0
+  if git -C "$APP_DIR" diff --quiet HEAD -- bundled/postgres-init.sql 2>/dev/null; then
+    return 0
+  fi
+  if [ "$DRY_RUN" = true ]; then
+    notice "legacy installer-stamped bundled/postgres-init.sql detected; a real run would preserve its password and restore the tracked template"
+    return 0
+  fi
+
+  local stamped=""
+  local head_content=""
+  local work_content=""
+  local expected=""
+  stamped="$(sv_stamped_authenticator_password "$APP_DIR")"
+  head_content="$(git -C "$APP_DIR" show HEAD:bundled/postgres-init.sql)" || \
+    die "cannot read bundled/postgres-init.sql from HEAD; refusing to discard local changes"
+  work_content="$(cat "$APP_DIR/bundled/postgres-init.sql")"
+  if [ -z "$stamped" ] || [ "$stamped" = "__SV_AUTHENTICATOR_PASSWORD__" ]; then
+    die "bundled/postgres-init.sql differs from HEAD without a stamped authenticator password; refusing to discard local changes — inspect, commit, or revert it manually, then re-run"
+  fi
+  expected="$(sv_literal_replace "$head_content" "__SV_AUTHENTICATOR_PASSWORD__" "$stamped")"
+  if [ "$expected" != "$work_content" ]; then
+    die "bundled/postgres-init.sql has local changes beyond the legacy stamped authenticator password; refusing to discard them — inspect, commit, or revert it manually, then re-run"
+  fi
+
+  # Persist the recovered password to .env when .env has none, so later
+  # renders keep using it after the tracked template is restored (and do
+  # not warn that no password was found).
+  local env_pw=""
+  env_pw="$(sv_env_value "$ENV_FILE" SV_AUTHENTICATOR_PASSWORD || true)"
+  if [ -z "$env_pw" ] || [ "$env_pw" = "__SV_AUTHENTICATOR_PASSWORD__" ]; then
+    # Edit only this key in a same-directory temp file (every other line,
+    # comment, and unknown key preserved), keep the original mode, then
+    # atomically rename over .env.
+    local env_tmp=""
+    env_tmp="$(mktemp "$APP_DIR/.env.tmp.XXXXXX")"
+    sv_env_apply "$ENV_FILE" "$env_tmp" "SV_AUTHENTICATOR_PASSWORD=$stamped" || \
+      { rm -f "$env_tmp"; die "could not update .env in place; original left untouched"; }
+    chmod "$(sv_file_mode "$ENV_FILE")" "$env_tmp"
+    mv "$env_tmp" "$ENV_FILE"
+  fi
+
+  git -C "$APP_DIR" checkout HEAD -- bundled/postgres-init.sql
+  render_bundled_init_sql
+  # The heal may have been the only tracked difference check_git_state saw.
+  if git -C "$APP_DIR" diff --quiet; then
+    TRACKED_DIRTY=false
+  else
+    TRACKED_DIRTY=true
+  fi
+  ok "restored legacy installer-stamped bundled/postgres-init.sql (authenticator password preserved in .env)"
 }
 
 check_git_state() {
@@ -309,9 +630,10 @@ confirm_plan() {
   [ "$DRY_RUN" = true ] && return 0
   [ "$ASSUME_YES" = true ] && return 0
 
-  if [ -e /dev/tty ]; then
+  if (exec < /dev/tty) 2>/dev/null; then
     local answer=""
-    read -r -p "Continue after creating the backup? [y/N] " answer < /dev/tty
+    read -r -p "Continue with the update? A backup will be created first. [y/N] " answer < /dev/tty || \
+      die "non-interactive update requires --yes"
     [[ "$answer" =~ ^[Yy]$ ]] || die "update cancelled"
   else
     die "non-interactive update requires --yes"
@@ -396,8 +718,10 @@ backup_database() {
   if [ "$USE_BUNDLED" = true ]; then
     local postgres_user="secretvault"
     local postgres_db="secretvault"
-    postgres_user="$(read_env_value POSTGRES_USER || printf '%s' 'secretvault')"
-    postgres_db="$(read_env_value POSTGRES_DB || printf '%s' 'secretvault')"
+    postgres_user="$(sv_env_value "$ENV_FILE" POSTGRES_USER || printf '%s' 'secretvault')"
+    postgres_db="$(sv_env_value "$ENV_FILE" POSTGRES_DB || printf '%s' 'secretvault')"
+    [ -n "$postgres_user" ] || postgres_user="secretvault"
+    [ -n "$postgres_db" ] || postgres_db="secretvault"
     compose ps -q postgres | grep -q . || die "bundled postgres service is not running; start the stack before upgrading"
     compose exec -T postgres pg_dump -U "$postgres_user" -d "$postgres_db" \
       --schema=secretvault --format=custom > "$BACKUP_DIR/secretvault.pg_dump"
@@ -406,7 +730,7 @@ backup_database() {
     require_command pg_dump
     require_command pg_dumpall
     local database_url=""
-    database_url="$(read_env_value SECRETVAULT_DATABASE_URL || true)"
+    database_url="$(sv_env_value "$ENV_FILE" SECRETVAULT_DATABASE_URL || true)"
     [ -n "$database_url" ] || die "SECRETVAULT_DATABASE_URL is missing from .env"
     local PG_DSN=""
     prepare_password_safe_dsn "$database_url"
@@ -523,14 +847,26 @@ wait_for_readiness() {
 deploy_release() {
   notice "Applying the release with the existing Compose topology"
   verify_compose_config || die "updated Compose configuration is invalid; no container restart was attempted"
+  if [ "$USE_BUNDLED" = true ]; then
+    # Do not rely on Compose re-running a completed one-shot `migrate`
+    # service during `up`: with the service container already exited 0,
+    # `up` may skip it even when the new image carries a new migration, and
+    # the app would start against the old schema. Build the new image, make
+    # sure Postgres is up, then run migrations explicitly. The runner is
+    # idempotent (history table) and NOTIFYs PostgREST to reload its schema
+    # cache, so an already-running PostgREST picks up new tables/RPCs. A
+    # migration failure aborts before any app container is touched.
+    compose build || die "bundled image build failed; no container restart was attempted"
+    compose up -d postgres || die "could not start the bundled postgres service"
+    if ! compose run --rm migrate; then
+      die "bundled database migrations failed (see migrate output above); the app was not restarted. Database backup is at: $BACKUP_DIR"
+    fi
+    ok "bundled migrations applied (migrate one-shot)"
+  fi
   compose up -d --build
   if ! wait_for_readiness; then
     echo -e "${RED}SecretVault did not become ready after 120 seconds.${RESET}" >&2
-    if [ -d "$BACKUP_DIR" ]; then
-      echo "The database backup is at: $BACKUP_DIR" >&2
-    else
-      echo "No backup was taken for this run (already-at-release re-apply)." >&2
-    fi
+    echo "The database backup is at: $BACKUP_DIR" >&2
     echo "Do not restore an older application image across forward-only migrations without also restoring the database backup." >&2
     echo "Inspect with: docker compose ${COMPOSE_FILES[*]} logs secretvault-mcp" >&2
     return 1
@@ -544,6 +880,10 @@ cleanup() {
 }
 
 main() {
+  # NOTE: never `exec < /dev/tty` here. Under `curl | bash -s`, stdin is the
+  # script pipe and bash may not have buffered it all yet; replacing fd 0
+  # would discard/hang on the unread remainder. The picker and the
+  # confirmation prompt read /dev/tty explicitly instead.
   parse_args "$@"
   trap cleanup EXIT
 
@@ -555,11 +895,30 @@ main() {
   require_command tar
   require_command tr
 
+  # No directory, no --yes, no terminal: there is nobody to ask, so fail
+  # clearly before any fetch or file change.
+  if [ "$DIR_EXPLICIT" = false ] && [ "$ASSUME_YES" = false ] && [ "$DRY_RUN" = false ] && ! tty_available; then
+    die "no deployment directory given and no terminal available; re-run with --dir <path> --yes"
+  fi
+  # Resolve first (no helper needed): the release commit is pinned before the
+  # helper is loaded, so a piped run fetches the helper from that exact commit.
+  resolve_release_ref
+  # Shared helpers (bundled detection, .env reads, init-SQL render). On any
+  # fetch failure this dies here, before lock, backup, or checkout changes.
+  # Loaded before discovery so the picker can report each install's mode.
+  load_deploy_common "$PWD" "$RELEASE_REF" || \
+    die "could not load scripts/deploy-common.sh at release ${RELEASE_REF:0:12}…; no changes were made"
+  # Plain interactive run (no --dir, terminal present): show what was found
+  # and let the user confirm, pick another install, or type a path. Scripted
+  # runs pass --dir (and --yes unattended) and skip this entirely.
+  if [ "$DIR_EXPLICIT" = false ] && [ "$ASSUME_YES" = false ] && tty_available; then
+    pick_interactive_dir
+  fi
   validate_app_dir
   select_compose_binary
   detect_compose_mode
+  check_backup_tools
   check_git_state
-  resolve_release_ref
 
   local current_commit=""
   current_commit="$(git -C "$APP_DIR" rev-parse HEAD)"
@@ -568,38 +927,42 @@ main() {
     verify_compose_config || die "current Compose configuration is invalid; no update was attempted"
     confirm_plan
     if [ "$DRY_RUN" = true ]; then
+      heal_legacy_bundled_init
       ok "dry run complete; no files or containers were changed"
       exit 0
     fi
-    # Self-heal (mirrors the client updater's skip-path refresh): a checkout
-    # can sit at the release commit while the running container was built
-    # from an older tree (manual checkout/rsync without a rebuild). Re-apply
-    # is a cached, near-no-op build when nothing changed, and readiness is
-    # verified either way. No backup: neither checkout nor database changes.
+    # Re-applying can heal the checkout/.env and restart containers, so back
+    # up first just like the normal path. Nothing is written before confirm.
     acquire_lock
-    BACKUP_DIR="(already at release; no backup taken)"
+    backup_all
+    heal_legacy_bundled_init
+    render_bundled_init_sql
     deploy_release
     ok "deployment re-applied and verified at ${RELEASE_REF:0:12}…"
     exit 0
   fi
 
   verify_compose_config || die "current Compose configuration is invalid; no update was attempted"
-  if [ "$DRY_RUN" = false ]; then
-    acquire_lock
-  fi
   confirm_plan
   if [ "$DRY_RUN" = true ]; then
+    heal_legacy_bundled_init
     ok "dry run complete; no files or containers were changed"
     exit 0
   fi
-
+  # Lock and backup only after confirmation, so declining (or Ctrl-C at the
+  # prompt) leaves no lock file, backup directory, or other trace on disk.
+  acquire_lock
   backup_all
+  # After backup + lock + confirmation: restore a legacy stamped template
+  # (sole-difference validated) so the fast-forward below can apply.
+  heal_legacy_bundled_init
   fetch_release
   if [ "$TRACKED_DIRTY" = true ]; then
     adopt_matching_release "$RELEASE_REF"
   else
     apply_release
   fi
+  render_bundled_init_sql
   deploy_release
 
   echo -e "${GREEN}========================================================================${RESET}"

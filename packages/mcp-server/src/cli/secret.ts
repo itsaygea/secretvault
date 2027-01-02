@@ -59,11 +59,14 @@ import { loadClientCredentials } from "./credentialStore.js";
 
 function printSecretUsage() {
   console.log("SecretVault Terminal Secret Manager");
-  console.log("Usage: secretvault-mcp [list|create|rotate|delete] [--url <url>] [--key <key>]");
+  console.log("Usage: secretvault-mcp secret [list|create|rotate|delete] [--url <url>] [--key <key>]");
 }
 
-export async function handleSecretCli(): Promise<void> {
-  const args = process.argv.slice(2);
+export async function handleSecretCli(argv: string[] = process.argv.slice(2)): Promise<void> {
+  // index.ts dispatches on argv[2] === "secret" and calls us with the full
+  // process argv still intact, so "secret" is args[0] here and the real
+  // subcommand (list/create/rotate/delete) is args[1]. Strip it when present.
+  const args = argv[0] === "secret" ? argv.slice(1) : argv;
 
   if (args.includes("--help") || args.includes("-h") || args[0] === "help") {
     printSecretUsage();
@@ -71,6 +74,12 @@ export async function handleSecretCli(): Promise<void> {
   }
 
   const subcommand = args[0] || "list";
+
+  if (["create", "add", "rotate", "delete", "rm"].includes(subcommand) && !process.stdin.isTTY) {
+    console.error(`\x1b[1;31mError: 'secretvault secret ${subcommand}' requires an interactive terminal on stdin.\x1b[0m`);
+    console.error("Run it from a terminal so prompts and secret input can be handled safely.");
+    process.exit(1);
+  }
 
   const urlIdx = args.indexOf("--url");
   const keyIdx = args.indexOf("--client-key") !== -1

@@ -35,7 +35,9 @@ services:
     volumes:
       # Bootstrap PostgREST roles (authenticator/anon/service_role + auth.role())
       # on first boot only. Migrations run afterwards via the `migrate` one-shot.
-      - ./bundled/postgres-init.sql:/docker-entrypoint-initdb.d/001-secretvault-roles.sql:ro
+      # The rendered copy is untracked (installer/updater generate it from the
+      # tracked template + SV_AUTHENTICATOR_PASSWORD) so checkouts stay clean.
+      - ./bundled/postgres-init.rendered.sql:/docker-entrypoint-initdb.d/001-secretvault-roles.sql:ro
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
       # pg_isready exits 0 once the server accepts connections. Checking as the
@@ -57,13 +59,21 @@ services:
   # ships migrate.js + the supabase/migrations) but bypass the server
   # entrypoint so the container runs migrations once and exits.
   migrate:
-    image: secretvault-mcp:latest
+    # Same image as the app service: the local build tag by default, or the
+    # registry image+digest when SECRETVAULT_IMAGE/SECRETVAULT_DIGEST are set
+    # (dist overlay). A hardcoded tag here would silently migrate with a
+    # stale local image while the app runs the pinned registry image.
+    image: "${SECRETVAULT_IMAGE:-secretvault-mcp:latest}${SECRETVAULT_DIGEST:+@${SECRETVAULT_DIGEST}}"
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       SECRETVAULT_DATABASE_URL: postgresql://${POSTGRES_USER:-secretvault}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-secretvault}
       SECRETVAULT_DATABASE_SSL: "false"
+      # Passthrough for manually-migrated installs without a history table;
+      # empty (unset) is a no-op in migrate.ts. Without this the one-shot
+      # could not honor a baseline configured in .env.
+      SECRETVAULT_MIGRATIONS_BASELINE: ${SECRETVAULT_MIGRATIONS_BASELINE:-}
     # Bypass the app entrypoint (which starts the HTTP server) and run the
     # migration entrypoint directly. restart: "no" so Compose does not loop a
     # failed migration silently — a migration error must be visible.
@@ -133,13 +143,32 @@ services:
         condition: service_started
     environment:
       # SV-AUD-013: the runtime app reaches the database ONLY through PostgREST
-      # (SECRETVAULT_SUPABASE_URL). The direct DATABASE_URL is intentionally
-      # absent here — it lives only on the migrate one-shot — so a compromised
-      # app container cannot bypass PostgREST/RLS by connecting to postgres.
+      # (SECRETVAULT_SUPABASE_URL). The direct DATABASE_URL lives only on the
+      # migrate one-shot. The base file loads .env via env_file, which DOES
+      # contain SECRETVAULT_DATABASE_URL plus the postgres superuser and
+      # authenticator passwords (the installer writes all of them), so blank
+      # those values here — `environment:` wins over `env_file:` — and keep
+      # the app off the backend network. A compromised app container then has
+      # no usable direct database credential and cannot bypass PostgREST/RLS.
+      # Bundled only: external installs keep the full .env (their entrypoint
+      # runs migrations with SECRETVAULT_DATABASE_URL).
+      SECRETVAULT_DATABASE_URL: ""
+      POSTGRES_USER: ""
+      POSTGRES_PASSWORD: ""
+      SV_AUTHENTICATOR_PASSWORD: ""
       SECRETVAULT_SUPABASE_URL: http://postgrest-proxy:8000
       SECRETVAULT_SUPABASE_SERVICE_KEY: ${SECRETVAULT_SUPABASE_SERVICE_KEY:?SECRETVAULT_SUPABASE_SERVICE_KEY must be set (see .env / install-server.sh)}
       # Raw JWT secret so the app can mint short-lived per-request tenant tokens.
       SECRETVAULT_PGRST_JWT_SECRET: ${SECRETVAULT_PGRST_JWT_SECRET:?SECRETVAULT_PGRST_JWT_SECRET must be set (see .env / install-server.sh)}
+    # Bundled mode: migrations already ran in the `migrate` one-shot, so bypass
+    # docker/entrypoint.sh, which would re-run migrate.js in THIS container.
+    # The app is deliberately not on `backend`, so it cannot reach postgres
+    # directly and must use PostgREST (RLS) — a compromised app cannot skip
+    # PostgREST with a direct database link. Postgres still publishes no host
+    # port. Trade-off: the app no longer self-migrates in bundled mode; the
+    # migrate one-shot (a depends_on gate above) owns schema changes.
+    entrypoint: ["node"]
+    command: ["packages/mcp-server/dist/index.js"]
     networks:
       - frontend
 

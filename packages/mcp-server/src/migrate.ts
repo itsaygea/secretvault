@@ -212,6 +212,7 @@ export async function runMigrations(options: {
       }
     }
 
+    let appliedAny = false;
     for (const migration of migrations) {
       const recordedChecksum = applied.get(migration.version);
       if (recordedChecksum) {
@@ -223,6 +224,21 @@ export async function runMigrations(options: {
 
       console.log(`[migrate] applying ${migration.filename}`);
       await applyMigration(client, migration);
+      appliedAny = true;
+    }
+
+    if (appliedAny) {
+      // PostgREST caches the schema at startup; a new table/RPC stays 404
+      // until it reloads. NOTIFY pgrst is PostgREST's documented reload
+      // signal (self-hosted and Supabase both listen). Best-effort: where
+      // nothing listens it is harmless, and a failure must not fail a
+      // migration that already committed.
+      try {
+        await client.query("NOTIFY pgrst, 'reload schema'");
+        console.log("[migrate] notified PostgREST to reload its schema cache");
+      } catch (error) {
+        console.warn(`[migrate] could not notify PostgREST to reload schema: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
   } finally {
     if (lockHeld) await releaseMigrationLock(client).catch(() => undefined);

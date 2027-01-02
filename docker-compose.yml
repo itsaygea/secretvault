@@ -18,6 +18,11 @@ services:
     # in production unless both unsafe override flags are also set.
     ports:
       - "${SECRETVAULT_PUBLISH_HOST:-127.0.0.1}:3004:3004"
+    # The app reads .env directly (env_file), so PORT, NODE_ENV, and any
+    # future setting reach it. External installs need the full file (the
+    # entrypoint runs migrations with SECRETVAULT_DATABASE_URL). Bundled
+    # mode blanks the direct-database credentials for this service in
+    # docker-compose.bundled.yml only.
     env_file:
       - .env
     healthcheck:

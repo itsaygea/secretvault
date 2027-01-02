@@ -11,7 +11,11 @@ describe("secret CLI list", () => {
     const originalError = console.error;
     const output: string[] = [];
 
-    process.argv = ["node", "secretvault", "list"];
+    // Real dispatcher argv: index.ts dispatches on argv[2] === "secret", so
+    // handleSecretCli receives "secret" as its first argument. Using bare
+    // ["node", "secretvault", "list"] here masked the slicing bug where
+    // `secretvault secret list` only printed usage.
+    process.argv = ["node", "secretvault", "secret", "list"];
     process.env.SECRETVAULT_URL = "https://vault.example.com";
     process.env.SECRETVAULT_CLIENT_KEY = "example-client-key";
     globalThis.fetch = async () => new Response(JSON.stringify({

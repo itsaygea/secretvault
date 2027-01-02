@@ -85,7 +85,8 @@ describe("SV-057 installer hardening — input validation", () => {
 
 describe("SV-057 installer hardening — atomic write and cleanup", () => {
   it("writes to a temporary file first", () => {
-    expect(installer).toMatch(/\$\{?ENV_FILE\}?\.tmp/);
+    // mktemp in the same directory as .env (atomic rename target dir).
+    expect(installer).toMatch(/mktemp \.\/\.env\.tmp\.XXXXXX/);
   });
 
   it("uses mv for atomic replacement", () => {
@@ -101,6 +102,13 @@ describe("SV-057 installer hardening — atomic write and cleanup", () => {
   });
 
   it("backs up existing .env before overwriting", () => {
-    expect(installer).toMatch(/\.env\.backup/);
+    // Timestamped 0600 backup via the shared helper, taken before editing.
+    expect(installer).toMatch(/sv_env_backup "\$ENV_FILE"/);
+    const deployCommon = readFileSync(
+      resolve(import.meta.dirname, "..", "..", "..", "scripts/deploy-common.sh"),
+      "utf8",
+    );
+    expect(deployCommon).toMatch(/\.backup-\$\(date/);
+    expect(deployCommon).toMatch(/chmod 600 "\$backup"/);
   });
 });

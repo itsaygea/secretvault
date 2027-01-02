@@ -1,5 +1,5 @@
 import { resolve } from "node:path";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it } from "@secretvault/testing";
 import { databaseSsl, DATABASE_SSL_INSECURE_CONFIRM, loadMigrations, migrationChecksum, sortMigrationNames } from "./migrate.js";
@@ -18,6 +18,15 @@ describe("startup migration helpers", () => {
       .toBe("4b6c5a59a6d02f82c421bfd0e4a4e0bbbb73489e6ab8d092543e84cfc73b89a3");
     expect(migrationChecksum("CREATE SCHEMA secretvault;"))
       .toBe(migrationChecksum("CREATE SCHEMA secretvault;"));
+  });
+
+  it("notifies PostgREST to reload its schema cache after applying migrations", () => {
+    // PostgREST caches the schema at startup; without the reload signal a
+    // newly migrated RPC/table returns 404 until PostgREST restarts. The
+    // notify must be best-effort so it can never fail a committed migration.
+    const source = readFileSync(resolve(process.cwd(), "packages/mcp-server/src/migrate.ts"), "utf8");
+    expect(source).toMatch(/NOTIFY pgrst, 'reload schema'/);
+    expect(source).toMatch(/appliedAny/);
   });
 
   it("loads the checked-in migration set in startup order", async () => {

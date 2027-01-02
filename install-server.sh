@@ -19,13 +19,76 @@
 
 set -euo pipefail
 
-main() {
-  # Attach stdin to TTY if available (required for curl | bash execution)
-  if [ -t 0 ]; then
-    : # Already running in TTY
-  elif [ -e /dev/tty ]; then
-    exec < /dev/tty 2>/dev/null || true
+# Locate this script for helper lookup. Empty when piped (curl | bash), where
+# BASH_SOURCE does not name a real file.
+SV_SCRIPT_PATH="${BASH_SOURCE[0]:-}"
+case "$SV_SCRIPT_PATH" in
+  /*) ;;
+  */*)
+    _sv_dir="$(cd -- "$(dirname -- "$SV_SCRIPT_PATH")" 2>/dev/null && pwd)" || _sv_dir=""
+    if [ -n "${_sv_dir:-}" ]; then SV_SCRIPT_PATH="$_sv_dir/$(basename -- "$SV_SCRIPT_PATH")"; else SV_SCRIPT_PATH=""; fi
+    ;;
+  *)
+    if [ -n "$SV_SCRIPT_PATH" ] && [ -f "$PWD/$SV_SCRIPT_PATH" ]; then SV_SCRIPT_PATH="$PWD/$SV_SCRIPT_PATH"; else SV_SCRIPT_PATH=""; fi
+    ;;
+esac
+unset _sv_dir
+
+# Load scripts/deploy-common.sh, shared with upgrade-server.sh. A local copy
+# is trusted only when this script is a file in its own clean Git checkout and
+# the helper is tracked, unmodified, in that same checkout. Piped runs and
+# copied scripts always fetch the helper from the resolved commit ($2), never
+# from the caller's current directory or a mutable branch. Callers pass the
+# checkout's actual commit (or the pinned release ref), so helper and installer
+# agree. A failed or partial fetch returns 1 before anything is sourced.
+# SECRETVAULT_RAW_BASE_URL overrides the raw-content base (mirrors/tests).
+load_deploy_common() {
+  local checkout_dir="${1:-$PWD}" ref="${2:-main}" dir="" tmp="" top="" top_real="" dir_real=""
+  local raw_base="${SECRETVAULT_RAW_BASE_URL:-https://raw.githubusercontent.com/itsaygea/secretvault}"
+  # A local helper is trusted only when this script is a real file inside its
+  # own clean Git checkout and the helper is tracked, unmodified, in that same
+  # checkout. Piped runs (and copied scripts) always fetch the helper from the
+  # resolved release commit.
+  if [ -n "$SV_SCRIPT_PATH" ] && [ -f "$SV_SCRIPT_PATH" ] && [ ! -L "$SV_SCRIPT_PATH" ]; then
+    dir="$(dirname -- "$SV_SCRIPT_PATH")"
+    if [ -f "$dir/scripts/deploy-common.sh" ] && [ ! -L "$dir/scripts/deploy-common.sh" ]; then
+      top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || true)"
+      if [ -n "$top" ] && [ -d "$top" ]; then
+        top_real="$(cd -- "$top" 2>/dev/null && pwd -P || true)"
+        dir_real="$(cd -- "$dir" 2>/dev/null && pwd -P || true)"
+        local script_name=""
+        script_name="$(basename -- "$SV_SCRIPT_PATH")"
+        if [ -n "$top_real" ] && [ "$top_real" = "$dir_real" ] && \
+           git -C "$dir" rev-parse --verify HEAD >/dev/null 2>&1 && \
+           git -C "$dir" ls-files --error-unmatch -- "$script_name" scripts/deploy-common.sh >/dev/null 2>&1 && \
+           git -C "$dir" diff --quiet HEAD -- "$script_name" scripts/deploy-common.sh 2>/dev/null; then
+          . "$dir/scripts/deploy-common.sh"
+          return 0
+        fi
+      fi
+    fi
   fi
+  case "$ref" in *[!A-Za-z0-9._/-]*|*..*|/*|-*) return 1 ;; esac
+  command -v curl >/dev/null 2>&1 || return 1
+  tmp="$(mktemp)" || return 1
+  curl -fsSL "${raw_base}/${ref}/scripts/deploy-common.sh" -o "$tmp" || { rm -f "$tmp"; return 1; }
+  if ! bash -n "$tmp" 2>/dev/null || [ ! -s "$tmp" ] || \
+     ! grep -q '^sv_env_value()' "$tmp" || ! grep -q '^sv_env_is_bundled()' "$tmp" || \
+     ! grep -q '^sv_render_bundled_init()' "$tmp"; then
+    echo -e "${RED}Error: fetched scripts/deploy-common.sh at ref '${ref}' is missing or incomplete; refusing to continue.${RESET}" >&2
+    rm -f "$tmp"
+    return 1
+  fi
+  . "$tmp"
+  rm -f "$tmp"
+  return 0
+}
+
+main() {
+  # NOTE: never `exec < /dev/tty` here. Under `curl | bash`, stdin is the
+  # script pipe and bash may not have buffered it all yet; replacing fd 0
+  # would discard/hang on the unread remainder. Every prompt below reads
+  # /dev/tty explicitly instead, which is safe in both invocation forms.
 
   # ANSI Color Definitions
   BOLD="\033[1m"
@@ -79,26 +142,63 @@ main() {
     echo -e "${GREEN}✓ Integrity verified (sha256 ${actual:0:16}…).${RESET}"
   }
 
-# Helper to read with default value (prints result to stdout, no eval)
+# A value containing a single quote or ending in a backslash cannot be
+# written to .env in a form Docker Compose can parse (verified against
+# real docker compose), so refuse it at the prompt before anything is
+# written. Helpers run under $() callers with set -e, so exit 1 aborts.
+reject_unquotable_value() {
+  case "$1" in
+    *\'*|*\\)
+      echo -e "${RED}Error: values containing a single quote (') or ending in a backslash cannot be written to .env safely for Docker Compose. Choose a different value. Aborting; no configuration was changed.${RESET}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+# Helper to read with default value (prints result to stdout, no eval).
+# Optional third arg "0" skips the unquotable check for values that are
+# URL-encoded before writing (DB user/password/name).
 prompt_with_default() {
   local prompt="$1"
   local default_val="$2"
+  local check_changed="${3:-1}"
   local input
   if [ -n "$default_val" ]; then
     read -rp "$(echo -e "${BOLD}${prompt}${RESET} [${YELLOW}${default_val}${RESET}]: ")" input < /dev/tty
-    echo "${input:-$default_val}"
   else
     read -rp "$(echo -e "${BOLD}${prompt}${RESET}: ")" input < /dev/tty
-    echo "$input"
   fi
+  input="${input:-$default_val}"
+  # A kept (unchanged) value is never rejected: sv_env_apply leaves its
+  # .env line verbatim, so a quote already there stays as-is.
+  if [ "$check_changed" != "0" ] && [ "$input" != "$default_val" ]; then
+    reject_unquotable_value "$input"
+  fi
+  echo "$input"
 }
 
-# Helper to read silent/hidden input (prints result to stdout, no eval)
+# Helper to read silent/hidden input (prints result to stdout, no eval).
+# Optional second arg is the existing value kept when the user presses Enter.
+# Optional third arg "0" skips the unquotable check (URL-encoded values).
 prompt_password() {
   local prompt="$1"
+  local default_val="${2:-}"
+  local check_changed="${3:-1}"
   local input
-  read -srp "$(echo -e "${BOLD}${prompt}${RESET}: ")" input < /dev/tty
-  echo ""
+  if [ -n "$default_val" ]; then
+    read -srp "$(echo -e "${BOLD}${prompt}${RESET} [${YELLOW}keep current${RESET}]: ")" input < /dev/tty
+  else
+    read -srp "$(echo -e "${BOLD}${prompt}${RESET}: ")" input < /dev/tty
+  fi
+  # Newline goes to stderr: this function's stdout is captured by callers, so
+  # an stdout newline here would become a leading newline in every value.
+  echo "" >&2
+  if [ -z "$input" ] && [ -n "$default_val" ]; then
+    input="$default_val"
+  fi
+  if [ "$check_changed" != "0" ] && [ "$input" != "$default_val" ]; then
+    reject_unquotable_value "$input"
+  fi
   echo "$input"
 }
 
@@ -116,6 +216,71 @@ url_encode() {
     esac
   done
   printf '%s' "$encoded"
+}
+
+# Percent-decode a URI component (inverse of url_encode).
+url_decode_component() {
+  local encoded="$1"
+  local decoded=""
+  local index=0
+  local char="" hex="" byte=""
+  while [ "$index" -lt "${#encoded}" ]; do
+    char="${encoded:index:1}"
+    if [ "$char" = '%' ] && [ "$((index + 2))" -lt "${#encoded}" ]; then
+      hex="${encoded:index+1:2}"
+      if [[ "$hex" =~ ^[0-9a-fA-F]{2}$ ]]; then
+        printf -v byte '%b' "\\x${hex}"
+        decoded+="$byte"
+        index=$((index + 3))
+        continue
+      fi
+    fi
+    decoded+="$char"
+    index=$((index + 1))
+  done
+  printf '%s' "$decoded"
+}
+
+# Parse an existing postgres:// URL into EXISTING_DB_* defaults for reconfigure.
+parse_existing_database_url() {
+  local url="$1" rest="" authority="" path="" userinfo="" hostport=""
+  EXISTING_DB_USER=""
+  EXISTING_DB_PASS=""
+  EXISTING_DB_HOST=""
+  EXISTING_DB_PORT=""
+  EXISTING_DB_NAME=""
+  [[ "$url" =~ ^postgres(ql)?:// ]] || return 0
+  rest="${url#*://}"
+  rest="${rest%%\?*}"
+  authority="${rest%%/*}"
+  if [ "$authority" != "$rest" ]; then
+    path="${rest#*/}"
+    path="${path%%/*}"
+  fi
+  if [[ "$authority" == *@* ]]; then
+    userinfo="${authority%@*}"
+    hostport="${authority##*@}"
+  else
+    hostport="$authority"
+  fi
+  if [ -n "$userinfo" ]; then
+    if [[ "$userinfo" == *:* ]]; then
+      EXISTING_DB_USER="$(url_decode_component "${userinfo%%:*}")"
+      EXISTING_DB_PASS="$(url_decode_component "${userinfo#*:}")"
+    else
+      EXISTING_DB_USER="$(url_decode_component "$userinfo")"
+    fi
+  fi
+  if [[ "$hostport" == \[*\]:* ]]; then
+    EXISTING_DB_HOST="${hostport%:*}"
+    EXISTING_DB_PORT="${hostport##*:}"
+  elif [[ "$hostport" == *:* ]]; then
+    EXISTING_DB_HOST="${hostport%:*}"
+    EXISTING_DB_PORT="${hostport##*:}"
+  else
+    EXISTING_DB_HOST="$hostport"
+  fi
+  EXISTING_DB_NAME="$(url_decode_component "$path")"
 }
 
 # Validate a numeric port is within 1-65535
@@ -187,11 +352,13 @@ if ! command -v docker &>/dev/null; then
   exit 1
 fi
 
-DOCKER_COMPOSE_CMD=""
+# Array, not a string: "docker compose" must stay two words when expanded
+# as "${DOCKER_COMPOSE_CMD[@]}"; a quoted single-word string is not found.
+DOCKER_COMPOSE_CMD=()
 if docker compose version &>/dev/null; then
-  DOCKER_COMPOSE_CMD="docker compose"
+  DOCKER_COMPOSE_CMD=(docker compose)
 elif command -v docker-compose &>/dev/null; then
-  DOCKER_COMPOSE_CMD="docker-compose"
+  DOCKER_COMPOSE_CMD=(docker-compose)
 else
   echo -e "${RED}Error: Docker Compose (docker compose or docker-compose) is not installed.${RESET}" >&2
   exit 1
@@ -265,38 +432,101 @@ if [ ! -f "docker-compose.yml" ]; then
   echo -e "${GREEN}✓ Working directory set to ${PWD}.${RESET}\n"
 fi
 
+# Shared deploy helpers (bundled detection, .env reads, init-SQL render), also
+# used by upgrade-server.sh. Loaded here, after the clone/cd above. The fetch
+# ref is the checkout's actual commit when it has .git, so a piped installer
+# and its helper come from the same commit; a failed/partial fetch aborts
+# before any configuration is written.
+HELPER_REF="$RELEASE_REF"
+if [ -d .git ]; then
+  _helper_head="$(git -C "$PWD" rev-parse HEAD 2>/dev/null || true)"
+  [ -n "$_helper_head" ] && HELPER_REF="$_helper_head"
+fi
+load_deploy_common "$PWD" "$HELPER_REF" || {
+  echo -e "${RED}Error: could not load scripts/deploy-common.sh at ref '${HELPER_REF}' (fetch failed or incomplete). Aborting; no configuration was changed.${RESET}" >&2
+  exit 1
+}
+
 # ------------------------------------------------------------------------------
 # 3. Check Existing Configuration (.env)
 # ------------------------------------------------------------------------------
 ENV_FILE=".env"
+# Same refusal as upgrade-server.sh: atomically renaming over a symlinked
+# .env would replace the link with a regular file (and stat would report
+# the link's 0777 mode). Refuse before reading or writing anything.
+if [ -L "$ENV_FILE" ]; then
+  echo -e "${RED}Error: .env must not be a symbolic link. Replace it with a regular file and re-run. Aborting; no configuration was changed.${RESET}" >&2
+  exit 1
+fi
+ENV_EXISTED=false
 PRESERVE_MASTER_KEY=""
+EXISTING_MASTER_KEY_FILE=""
 EXISTING_ADMIN_PASS=""
+EXISTING_SUPABASE_URL=""
+EXISTING_SUPABASE_SERVICE_KEY=""
+EXISTING_DATABASE_URL=""
+EXISTING_DB_SSL=""
+EXISTING_PGRST_JWT_SECRET=""
+EXISTING_ALLOWED_ORIGINS=""
+EXISTING_EGRESS_ALLOWLIST=""
+EXISTING_PUBLISH_HOST=""
+EXISTING_DB_USER=""
+EXISTING_DB_PASS=""
+EXISTING_DB_HOST=""
+EXISTING_DB_PORT=""
+EXISTING_DB_NAME=""
 
 if [ -f "$ENV_FILE" ]; then
+  ENV_EXISTED=true
   echo -e "${YELLOW}Notice: Existing .env configuration file detected.${RESET}"
 
-  if grep -q "^SECRETVAULT_MASTER_KEY=" "$ENV_FILE"; then
-    EXISTING_KEY=$(grep "^SECRETVAULT_MASTER_KEY=" "$ENV_FILE" | cut -d'=' -f2- | tr -d '"' | tr -d "'")
-    if [ -n "$EXISTING_KEY" ]; then
-      PRESERVE_MASTER_KEY="$EXISTING_KEY"
-      echo -e "${GREEN}✓ Preserving existing master key from .env file.${RESET}"
-    fi
+  EXISTING_KEY="$(sv_env_value "$ENV_FILE" SECRETVAULT_MASTER_KEY || true)"
+  if [ -n "$EXISTING_KEY" ]; then
+    PRESERVE_MASTER_KEY="$EXISTING_KEY"
+    echo -e "${GREEN}✓ Preserving existing master key from .env file.${RESET}"
+  fi
+  # A key-file reference is an existing master key too: never generate one
+  # (or write a SECRETVAULT_MASTER_KEY line next to it — the app fails
+  # closed on both being set).
+  EXISTING_MASTER_KEY_FILE="$(sv_env_value "$ENV_FILE" SECRETVAULT_MASTER_KEY_FILE || true)"
+  if [ -z "$EXISTING_MASTER_KEY_FILE" ]; then
+    EXISTING_MASTER_KEY_FILE="$(sv_env_value "$ENV_FILE" MASTER_KEY_FILE || true)"
+  fi
+  if [ -n "$EXISTING_MASTER_KEY_FILE" ]; then
+    echo -e "${GREEN}✓ Preserving existing master key file reference from .env file.${RESET}"
   fi
 
-  if grep -q "^SECRETVAULT_UI_PASSWORD=" "$ENV_FILE"; then
-    EXISTING_ADMIN_PASS=$(grep "^SECRETVAULT_UI_PASSWORD=" "$ENV_FILE" | cut -d'=' -f2- | tr -d '"' | tr -d "'")
-  fi
+  EXISTING_ADMIN_PASS="$(sv_env_value "$ENV_FILE" SECRETVAULT_UI_PASSWORD || true)"
+  EXISTING_SUPABASE_URL="$(sv_env_value "$ENV_FILE" SECRETVAULT_SUPABASE_URL || true)"
+  EXISTING_SUPABASE_SERVICE_KEY="$(sv_env_value "$ENV_FILE" SECRETVAULT_SUPABASE_SERVICE_KEY || true)"
+  EXISTING_DATABASE_URL="$(sv_env_value "$ENV_FILE" SECRETVAULT_DATABASE_URL || true)"
+  EXISTING_DB_SSL="$(sv_env_value "$ENV_FILE" SECRETVAULT_DATABASE_SSL || true)"
+  EXISTING_PGRST_JWT_SECRET="$(sv_env_value "$ENV_FILE" SECRETVAULT_PGRST_JWT_SECRET || true)"
+  EXISTING_ALLOWED_ORIGINS="$(sv_env_value "$ENV_FILE" SECRETVAULT_ALLOWED_ORIGINS || true)"
+  EXISTING_EGRESS_ALLOWLIST="$(sv_env_value "$ENV_FILE" SECRETVAULT_EGRESS_ALLOWLIST || true)"
+  EXISTING_PUBLISH_HOST="$(sv_env_value "$ENV_FILE" SECRETVAULT_PUBLISH_HOST || true)"
+  parse_existing_database_url "$EXISTING_DATABASE_URL"
 
   read -rp "$(echo -e "${BOLD}Do you want to update configuration settings? [y/N]${RESET}: ")" UPDATE_CFG < /dev/tty
   if [[ ! "$UPDATE_CFG" =~ ^[Yy]$ ]]; then
     echo -e "${GREEN}Proceeding directly to container startup...${RESET}"
     echo "Starting containers..."
     # Detect bundled mode from existing config so the right compose files load.
+    # One shared rule (sv_env_is_bundled): a blank POSTGRES_PASSWORD= from
+    # .env.example does not count as bundled.
     COMPOSE_FILES=(-f docker-compose.yml)
-    if grep -q "^POSTGRES_PASSWORD=" "$ENV_FILE"; then
+    if sv_env_is_bundled "$ENV_FILE"; then
       COMPOSE_FILES+=(-f docker-compose.bundled.yml)
+      # Render the untracked init SQL bundled postgres bind-mounts on first
+      # boot. A hand-pulled old install has .env but no rendered copy (it is
+      # untracked), and Docker would mount a directory in its place. The
+      # password comes from .env, falling back to a legacy stamped template.
+      if ! sv_render_bundled_init "$PWD"; then
+        echo -e "${RED}Error: bundled mode detected but no SV_AUTHENTICATOR_PASSWORD found in .env or bundled/postgres-init.sql; cannot render bundled/postgres-init.rendered.sql. Aborting.${RESET}" >&2
+        exit 1
+      fi
     fi
-    "$DOCKER_COMPOSE_CMD" "${COMPOSE_FILES[@]}" up -d
+    "${DOCKER_COMPOSE_CMD[@]}" "${COMPOSE_FILES[@]}" up -d
 
     echo -e "${BOLD}Waiting for SecretVault server health check...${RESET}"
     HEALTHY=false
@@ -325,7 +555,7 @@ echo -e "\n${CYAN}--- Step 1: Master Encryption Key Setup ---${RESET}"
 MASTER_KEY="$PRESERVE_MASTER_KEY"
 NEWLY_GENERATED_MASTER_KEY=false
 
-if [ -z "$MASTER_KEY" ]; then
+if [ -z "$MASTER_KEY" ] && [ -z "$EXISTING_MASTER_KEY_FILE" ]; then
   echo "The Master Key encrypts all stored secrets using AES-256-GCM."
   echo "1) Automatically generate a random 32-byte key (Recommended)"
   echo "2) Manually enter an existing 64-character hex master key"
@@ -363,7 +593,15 @@ echo -e "  ${BOLD}1) Bundled Local PostgreSQL (Recommended)${RESET} — zero-dep
 echo "     (local postgres:16-alpine + PostgREST, runs entirely in Docker Compose)"
 echo "  2) Existing PostgreSQL — Homelab, Neon, RDS, ElephantSQL, etc."
 echo "  3) Supabase Cloud — Project URL + service_role key + direct connection URI"
-BACKEND_OPTION=$(prompt_with_default "Select backend" "1")
+# Existing installs keep their backend when the operator presses Enter.
+DEFAULT_BACKEND="1"
+if [ -f "$ENV_FILE" ] && ! sv_env_is_bundled "$ENV_FILE"; then
+  DEFAULT_BACKEND="2"
+  case "$EXISTING_SUPABASE_URL" in
+    *supabase.co*|*supabase.*) DEFAULT_BACKEND="3" ;;
+  esac
+fi
+BACKEND_OPTION=$(prompt_with_default "Select backend" "$DEFAULT_BACKEND")
 
 # Mode flag drives .env contents + which compose files load later.
 BUNDLED_MODE=false
@@ -375,32 +613,48 @@ case "$BACKEND_OPTION" in
     COMPOSE_FILES+=(-f docker-compose.bundled.yml)
     echo -e "${GREEN}✓ Bundled mode selected. Local PostgreSQL + PostgREST will be provisioned.${RESET}"
 
-    # Auto-generate every credential the bundled stack needs. Nothing here is
-    # operator-entered, so bundled mode is genuinely 1-click.
-    echo -e "${BOLD}Generating bundled stack credentials...${RESET}"
-    POSTGRES_DB="secretvault"
-    POSTGRES_USER="secretvault"
-    POSTGRES_PASSWORD=$(openssl rand -hex 24)
+    # Bundled credentials: preserve any already in .env. Re-running the
+    # installer to reconfigure must not rotate them — the existing Postgres
+    # volume keeps the passwords it was initialized with, so regenerating
+    # would strand the stack. Only missing values are generated.
+    echo -e "${BOLD}Preparing bundled stack credentials...${RESET}"
+    POSTGRES_DB="$(sv_env_value "$ENV_FILE" POSTGRES_DB || true)"
+    POSTGRES_DB="${POSTGRES_DB:-secretvault}"
+    POSTGRES_USER="$(sv_env_value "$ENV_FILE" POSTGRES_USER || true)"
+    POSTGRES_USER="${POSTGRES_USER:-secretvault}"
+    POSTGRES_PASSWORD="$(sv_env_value "$ENV_FILE" POSTGRES_PASSWORD || true)"
+    if [ -z "$POSTGRES_PASSWORD" ]; then
+      POSTGRES_PASSWORD=$(openssl rand -hex 24)
+    else
+      echo -e "${GREEN}✓ Preserving existing bundled Postgres password from .env.${RESET}"
+    fi
     # 32-byte JWT secret governs PostgREST API access; the app's service key is
     # an HS256 service_role JWT minted against this secret.
-    PGRST_JWT_SECRET=$(openssl rand -hex 32)
+    PGRST_JWT_SECRET="$(sv_env_value "$ENV_FILE" PGRST_JWT_SECRET || true)"
+    if [ -z "$PGRST_JWT_SECRET" ]; then
+      PGRST_JWT_SECRET=$(openssl rand -hex 32)
+    else
+      echo -e "${GREEN}✓ Preserving existing PostgREST JWT secret from .env.${RESET}"
+    fi
     SECRETVAULT_SUPABASE_SERVICE_KEY=$(mint_service_role_jwt "$PGRST_JWT_SECRET")
     # SV-AUD-013: per-install authenticator password (PostgREST↔Postgres) and the
     # raw JWT secret the app uses to mint short-lived per-request tenant tokens.
-    SV_AUTHENTICATOR_PASSWORD=$(openssl rand -hex 24)
+    # Legacy installs may only have it stamped in the tracked template.
+    SV_AUTHENTICATOR_PASSWORD="$(sv_authenticator_password "$PWD" "$ENV_FILE")"
+    if [ -z "$SV_AUTHENTICATOR_PASSWORD" ]; then
+      SV_AUTHENTICATOR_PASSWORD=$(openssl rand -hex 24)
+    else
+      echo -e "${GREEN}✓ Preserving existing authenticator password.${RESET}"
+    fi
     SECRETVAULT_PGRST_JWT_SECRET="$PGRST_JWT_SECRET"
+    SUPABASE_URL="http://postgrest-proxy:8000"
     SECRETVAULT_SUPABASE_URL="http://postgrest-proxy:8000"
     DATABASE_URL="postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}"
     DB_SSL="false"
-    echo -e "${GREEN}✓ Postgres password, PostgREST JWT secret, and service key generated.${RESET}"
-    # SV-AUD-013: stamp the per-install authenticator password into the bundled
-    # postgres init SQL (bind-mounted into postgres on first boot). The placeholder
-    # is replaced only here, so each install gets a unique network-internal password.
-    if [ -f bundled/postgres-init.sql ]; then
-      # Match the placeholder or a previously stamped password so re-runs
-      # rotate the authenticator password instead of only the first install.
-      sed -i -E "s/(CREATE ROLE authenticator LOGIN PASSWORD ')[^']*/\1${SV_AUTHENTICATOR_PASSWORD}" bundled/postgres-init.sql
-    fi
+    echo -e "${GREEN}✓ Bundled credentials ready (existing values preserved, missing ones generated).${RESET}"
+    # SV-AUD-013: the init SQL render happens after .env is written, below:
+    # later prompts (egress confirmation, plaintext acknowledgement) can
+    # still abort, and an aborted run must write nothing.
     ;;
   2)
     echo -e "${CYAN}--- Step 3: PostgreSQL Database URL ---${RESET}"
@@ -408,33 +662,45 @@ case "$BACKEND_OPTION" in
     echo "1) Guided setup (Enter Host, Port, User, Password, DB Name)"
     echo "2) Enter full PostgreSQL connection URL"
     DB_OPTION=$(prompt_with_default "Select option" "1")
+    DB_HOST_DEFAULT="${EXISTING_DB_HOST:-db.example.com}"
+    DB_PORT_DEFAULT="${EXISTING_DB_PORT:-5432}"
+    DB_USER_DEFAULT="${EXISTING_DB_USER:-supabase_admin}"
+    DB_NAME_DEFAULT="${EXISTING_DB_NAME:-postgres}"
+    DB_SSL_DEFAULT="${EXISTING_DB_SSL:-true}"
 
     if [ "$DB_OPTION" = "1" ]; then
-      DB_HOST=$(prompt_with_default "PostgreSQL Host" "db.example.com")
-      DB_PORT=$(prompt_with_default "PostgreSQL Port" "5432")
+      DB_HOST=$(prompt_with_default "PostgreSQL Host" "$DB_HOST_DEFAULT")
+      DB_PORT=$(prompt_with_default "PostgreSQL Port" "$DB_PORT_DEFAULT")
       while ! validate_port "$DB_PORT"; do
         echo -e "${RED}Error: Port must be a number between 1 and 65535.${RESET}" >&2
-        DB_PORT=$(prompt_with_default "PostgreSQL Port" "5432")
+        DB_PORT=$(prompt_with_default "PostgreSQL Port" "$DB_PORT_DEFAULT")
       done
-      DB_USER=$(prompt_with_default "PostgreSQL User" "supabase_admin")
-      DB_PASS=$(prompt_password     "PostgreSQL Password")
-      DB_NAME=$(prompt_with_default "PostgreSQL Database Name" "postgres")
-      DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "true")
+      DB_USER=$(prompt_with_default "PostgreSQL User" "$DB_USER_DEFAULT" "0")
+      DB_PASS=$(prompt_password     "PostgreSQL Password" "$EXISTING_DB_PASS" "0")
+      DB_NAME=$(prompt_with_default "PostgreSQL Database Name" "$DB_NAME_DEFAULT" "0")
+      DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
       while ! validate_boolean "$DB_SSL"; do
         echo -e "${RED}Error: Must be 'true' or 'false'.${RESET}" >&2
-        DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "true")
+        DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
       done
 
-      encoded_user=$(url_encode "$DB_USER")
-      encoded_pass=$(url_encode "$DB_PASS")
-      encoded_db=$(url_encode "$DB_NAME")
-      DATABASE_URL="postgresql://${encoded_user}:${encoded_pass}@${DB_HOST}:${DB_PORT}/${encoded_db}"
+      if [ -n "$EXISTING_DATABASE_URL" ] && \
+         [ "$DB_HOST" = "$DB_HOST_DEFAULT" ] && [ "$DB_PORT" = "$DB_PORT_DEFAULT" ] && \
+         [ "$DB_USER" = "$DB_USER_DEFAULT" ] && [ "$DB_PASS" = "$EXISTING_DB_PASS" ] && \
+         [ "$DB_NAME" = "$DB_NAME_DEFAULT" ]; then
+        DATABASE_URL="$EXISTING_DATABASE_URL"
+      else
+        encoded_user=$(url_encode "$DB_USER")
+        encoded_pass=$(url_encode "$DB_PASS")
+        encoded_db=$(url_encode "$DB_NAME")
+        DATABASE_URL="postgresql://${encoded_user}:${encoded_pass}@${DB_HOST}:${DB_PORT}/${encoded_db}"
+      fi
     else
-      DATABASE_URL=$(prompt_password "Enter full PostgreSQL URL")
-      DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "true")
+      DATABASE_URL=$(prompt_password "Enter full PostgreSQL URL" "$EXISTING_DATABASE_URL")
+      DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
       while ! validate_boolean "$DB_SSL"; do
         echo -e "${RED}Error: Must be 'true' or 'false'.${RESET}" >&2
-        DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "true")
+        DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
       done
     fi
 
@@ -446,15 +712,23 @@ case "$BACKEND_OPTION" in
     echo "SECRETVAULT_SUPABASE_URL is the HTTPS Web / REST API endpoint (PostgREST)."
     echo "(For Supabase Cloud: https://your-project.supabase.co ; for self-hosted"
     echo " PostgREST pointing at the database above, enter its URL.)"
-    SUPABASE_URL=$(prompt_with_default "PostgREST / Supabase REST URL" "https://supabase.example.com")
+    SUPABASE_URL_DEFAULT="${EXISTING_SUPABASE_URL:-https://supabase.example.com}"
+    SUPABASE_URL=$(prompt_with_default "PostgREST / Supabase REST URL" "$SUPABASE_URL_DEFAULT")
     while ! validate_url "$SUPABASE_URL"; do
       echo -e "${RED}Error: Must be a valid http(s) URL.${RESET}" >&2
-      SUPABASE_URL=$(prompt_with_default "PostgREST / Supabase REST URL" "https://supabase.example.com")
+      SUPABASE_URL=$(prompt_with_default "PostgREST / Supabase REST URL" "$SUPABASE_URL_DEFAULT")
     done
     echo -e "\nSECRETVAULT_SUPABASE_SERVICE_KEY is the administrative service_role JWT key."
-    SUPABASE_SERVICE_KEY=$(prompt_password "Supabase Service Role Key")
-    if [ -z "$SUPABASE_SERVICE_KEY" ]; then
+    SECRETVAULT_SUPABASE_SERVICE_KEY=$(prompt_password "Supabase Service Role Key" "$EXISTING_SUPABASE_SERVICE_KEY")
+    if [ -z "$SECRETVAULT_SUPABASE_SERVICE_KEY" ]; then
       echo -e "${RED}Error: Supabase Service Role Key cannot be empty.${RESET}" >&2
+      exit 1
+    fi
+    echo -e "\nSECRETVAULT_PGRST_JWT_SECRET is the PostgREST JWT secret the app uses to mint per-request tenant tokens."
+    echo "(Self-hosted PostgREST: its PGRST_JWT_SECRET; Supabase project: the API JWT secret.)"
+    SECRETVAULT_PGRST_JWT_SECRET=$(prompt_password "PostgREST JWT Secret" "$EXISTING_PGRST_JWT_SECRET")
+    if [ -z "$SECRETVAULT_PGRST_JWT_SECRET" ]; then
+      echo -e "${RED}Error: PostgREST JWT Secret cannot be empty.${RESET}" >&2
       exit 1
     fi
     ;;
@@ -462,32 +736,41 @@ case "$BACKEND_OPTION" in
     echo -e "${CYAN}--- Step 3: Supabase Cloud Connectivity ---${RESET}"
     echo "SECRETVAULT_SUPABASE_URL is the HTTPS Web / REST API endpoint for your Supabase project."
     echo "(e.g., https://supabase.example.com or https://your-project.supabase.co)"
-    SUPABASE_URL=$(prompt_with_default "Supabase API URL" "https://supabase.example.com")
+    SUPABASE_URL_DEFAULT="${EXISTING_SUPABASE_URL:-https://supabase.example.com}"
+    SUPABASE_URL=$(prompt_with_default "Supabase API URL" "$SUPABASE_URL_DEFAULT")
     while ! validate_url "$SUPABASE_URL"; do
       echo -e "${RED}Error: Must be a valid http(s) URL.${RESET}" >&2
-      SUPABASE_URL=$(prompt_with_default "Supabase API URL" "https://supabase.example.com")
+      SUPABASE_URL=$(prompt_with_default "Supabase API URL" "$SUPABASE_URL_DEFAULT")
     done
 
     echo -e "\nSECRETVAULT_SUPABASE_SERVICE_KEY is the administrative service_role JWT key."
     echo "(Found in Supabase Dashboard > Settings > API > service_role key)"
-    SUPABASE_SERVICE_KEY=$(prompt_password "Supabase Service Role Key")
-    if [ -z "$SUPABASE_SERVICE_KEY" ]; then
+    SECRETVAULT_SUPABASE_SERVICE_KEY=$(prompt_password "Supabase Service Role Key" "$EXISTING_SUPABASE_SERVICE_KEY")
+    if [ -z "$SECRETVAULT_SUPABASE_SERVICE_KEY" ]; then
       echo -e "${RED}Error: Supabase Service Role Key cannot be empty.${RESET}" >&2
+      exit 1
+    fi
+    echo -e "\nSECRETVAULT_PGRST_JWT_SECRET is the raw JWT secret the app uses to mint per-request tenant tokens."
+    echo "(Found in Supabase Dashboard > Settings > API > JWT secret.)"
+    SECRETVAULT_PGRST_JWT_SECRET=$(prompt_password "PostgREST JWT Secret" "$EXISTING_PGRST_JWT_SECRET")
+    if [ -z "$SECRETVAULT_PGRST_JWT_SECRET" ]; then
+      echo -e "${RED}Error: PostgREST JWT Secret cannot be empty.${RESET}" >&2
       exit 1
     fi
 
     echo -e "\n${CYAN}--- Step 4: Supabase Direct PostgreSQL Connection ---${RESET}"
     echo "Direct connection string for startup schema migrations (Supabase Dashboard"
     echo "> Settings > Database > Connection string, URI mode)."
-    DATABASE_URL=$(prompt_password "Enter Supabase direct PostgreSQL URL")
+    DATABASE_URL=$(prompt_password "Enter Supabase direct PostgreSQL URL" "$EXISTING_DATABASE_URL")
     if [ -z "$DATABASE_URL" ]; then
       echo -e "${RED}Error: Database URL cannot be empty.${RESET}" >&2
       exit 1
     fi
-    DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "true")
+    DB_SSL_DEFAULT="${EXISTING_DB_SSL:-true}"
+    DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
     while ! validate_boolean "$DB_SSL"; do
       echo -e "${RED}Error: Must be 'true' or 'false'.${RESET}" >&2
-      DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "true")
+      DB_SSL=$(prompt_with_default "Require SSL with certificate verification (true/false)" "$DB_SSL_DEFAULT")
     done
     ;;
   *)
@@ -539,7 +822,7 @@ fi
 echo -e "${CYAN}--- Step 6: Web UI & Proxy Options ---${RESET}"
 echo -e "${CYAN}Allowed Origins (CORS): the final HTTPS URL(s) users reach the Web UI through"
 echo -e "(e.g. behind Caddy / Nginx). Plaintext http://localhost is fine for local-only testing.${RESET}"
-ALLOWED_ORIGINS=$(prompt_with_default "Allowed Origins (CORS)" "https://vault.example.com")
+ALLOWED_ORIGINS=$(prompt_with_default "Allowed Origins (CORS)" "${EXISTING_ALLOWED_ORIGINS:-https://vault.example.com}")
 
 # ── Egress allowlist (SV-058) ──────────────────────────────────────────────
 # The previous prompt implied an empty value meant unrestricted access, which
@@ -561,7 +844,7 @@ echo -e "additionally opt a destination into private-network mode (RFC1918 / loo
 echo -e "treat admin-created destinations as an explicit override of this boundary.${RESET}"
 echo -e "${BOLD}Enter a comma-separated list of exact HTTPS origins to permit for non-admins.${RESET}"
 echo -e "${CYAN}Recommended: leave empty for a strict default-deny, then add origins as needed.${RESET}"
-EGRESS_ALLOWLIST=$(prompt_with_default "Permitted non-admin origins (empty = default-deny)" "")
+EGRESS_ALLOWLIST=$(prompt_with_default "Permitted non-admin origins (empty = default-deny)" "${EXISTING_EGRESS_ALLOWLIST:-}")
 
 echo ""
 echo -e "${BOLD}Resulting egress boundary:${RESET}"
@@ -592,7 +875,7 @@ echo -e "must go through a TLS-terminating reverse proxy (Caddy / Nginx / Tailsc
 echo -e "— see docker-compose.caddy.yml and docs/install.md. Exposing plaintext HTTP on a"
 echo -e "non-loopback interface would leak passwords, session tokens, setup codes, and"
 echo -e "step-up data over the network.${RESET}"
-PUBLISH_HOST=$(prompt_with_default "Host-side publish address for port 3004" "127.0.0.1")
+PUBLISH_HOST=$(prompt_with_default "Host-side publish address for port 3004" "${EXISTING_PUBLISH_HOST:-127.0.0.1}")
 
 EXTERNAL_PLAINTEXT="false"
 if [ "$PUBLISH_HOST" != "127.0.0.1" ] && [ "$PUBLISH_HOST" != "::1" ] && [ "$PUBLISH_HOST" != "localhost" ]; then
@@ -618,19 +901,12 @@ fi
 # ------------------------------------------------------------------------------
 echo -e "\n${BOLD}Writing .env configuration file...${RESET}"
 
-ENV_TMP="${ENV_FILE}.tmp"
+ENV_TMP=""
 
-# Backup existing .env if present
-if [ -f "$ENV_FILE" ]; then
-  ENV_BACKUP="${ENV_FILE}.backup"
-  cp "$ENV_FILE" "$ENV_BACKUP"
-  chmod 600 "$ENV_BACKUP"
-  echo -e "${GREEN}✓ Existing .env backed up to .env.backup${RESET}"
-fi
-
-# Clean up temp file on exit
+# Clean up temp file on exit. Until the atomic rename below, the original
+# .env is never touched: a failure or Ctrl-C leaves it byte-identical.
 cleanup_env_tmp() {
-  rm -f "$ENV_TMP"
+  if [ -n "$ENV_TMP" ]; then rm -f "$ENV_TMP"; fi
 }
 trap cleanup_env_tmp EXIT
 
@@ -645,6 +921,61 @@ env_quote() {
 # Set restrictive umask so temp file is created with 600-equivalent perms
 umask 077
 
+if [ "$ENV_EXISTED" = true ]; then
+  # Reconfigure an existing .env in place — never regenerate it from a key
+  # list (that dropped unknown keys, comments, and TLS/PORT settings).
+  # Copy it first (timestamped, 0600), edit only the settings whose value
+  # actually changed in a temp file in the same directory, preserve the
+  # original mode, then atomically rename over the original. Enter at a
+  # prompt keeps the current value, so unchanged keys are not rewritten.
+  ENV_BACKUP="$(sv_env_backup "$ENV_FILE")" || {
+    echo -e "${RED}Error: could not back up existing .env; aborting without changes.${RESET}" >&2
+    exit 1
+  }
+  echo -e "${GREEN}✓ Existing .env backed up to ${ENV_BACKUP}${RESET}"
+  ENV_UPDATES=()
+  if [ -z "$EXISTING_MASTER_KEY_FILE" ]; then
+    ENV_UPDATES+=("SECRETVAULT_MASTER_KEY=$MASTER_KEY")
+  fi
+  ENV_UPDATES+=(
+    "SECRETVAULT_SUPABASE_URL=$SUPABASE_URL"
+    "SECRETVAULT_SUPABASE_SERVICE_KEY=$SECRETVAULT_SUPABASE_SERVICE_KEY"
+    "SECRETVAULT_DATABASE_URL=$DATABASE_URL"
+    "SECRETVAULT_DATABASE_SSL=${DB_SSL:-true}"
+    "SECRETVAULT_PGRST_JWT_SECRET=$SECRETVAULT_PGRST_JWT_SECRET"
+    "SECRETVAULT_UI_PASSWORD=$ADMIN_PASS"
+    "SECRETVAULT_ALLOWED_ORIGINS=$ALLOWED_ORIGINS"
+    "SECRETVAULT_EGRESS_ALLOWLIST=$EGRESS_ALLOWLIST"
+    "SECRETVAULT_PUBLISH_HOST=$PUBLISH_HOST"
+  )
+  if [ "$EXTERNAL_PLAINTEXT" = true ]; then
+    ENV_UPDATES+=(
+      "SECRETVAULT_ALLOW_PLAINTEXT_EXTERNAL=1"
+      "SECRETVAULT_ALLOW_PLAINTEXT_EXTERNAL_CONFIRM=I-know-this-is-insecure"
+    )
+  else
+    # Blank stale flags a previous run confirmed (no-op when absent).
+    ENV_UPDATES+=(
+      "SECRETVAULT_ALLOW_PLAINTEXT_EXTERNAL="
+      "SECRETVAULT_ALLOW_PLAINTEXT_EXTERNAL_CONFIRM="
+    )
+  fi
+  if [ "$BUNDLED_MODE" = true ]; then
+    ENV_UPDATES+=(
+      "POSTGRES_DB=$POSTGRES_DB"
+      "POSTGRES_USER=$POSTGRES_USER"
+      "POSTGRES_PASSWORD=$POSTGRES_PASSWORD"
+      "PGRST_JWT_SECRET=$PGRST_JWT_SECRET"
+      "SV_AUTHENTICATOR_PASSWORD=$SV_AUTHENTICATOR_PASSWORD"
+    )
+  fi
+  ENV_TMP="$(mktemp ./.env.tmp.XXXXXX)"
+  sv_env_apply "$ENV_FILE" "$ENV_TMP" "${ENV_UPDATES[@]}"
+  chmod "$(sv_file_mode "$ENV_FILE")" "$ENV_TMP"
+  mv "$ENV_TMP" "$ENV_FILE"
+  echo -e "${GREEN}✓ .env updated in place (only changed settings rewritten — comments and unknown keys preserved).${RESET}"
+else
+ENV_TMP="$(mktemp ./.env.tmp.XXXXXX)"
 {
   printf '# ── SecretVault Master Encryption Key ─────────────────────────────────\n'
   printf "SECRETVAULT_MASTER_KEY=%s\n" "$(env_quote "$MASTER_KEY")"
@@ -655,6 +986,9 @@ umask 077
   printf "SECRETVAULT_SUPABASE_SERVICE_KEY=%s\n" "$(env_quote "$SECRETVAULT_SUPABASE_SERVICE_KEY")"
   printf "SECRETVAULT_DATABASE_URL=%s\n" "$(env_quote "$DATABASE_URL")"
   printf "SECRETVAULT_DATABASE_SSL=%s\n" "${DB_SSL:-true}"
+  # Always written: bundled mode sets it from the generated secret above;
+  # external/Supabase modes prompt for it (the app mints tenant JWTs with it).
+  printf "SECRETVAULT_PGRST_JWT_SECRET=%s\n" "$(env_quote "$SECRETVAULT_PGRST_JWT_SECRET")"
 
   printf '\n'
   printf '# ── Admin Bootstrap Password ──────────────────────────────────────────\n'
@@ -686,17 +1020,26 @@ umask 077
     printf "POSTGRES_USER=%s\n" "$(env_quote "$POSTGRES_USER")"
     printf "POSTGRES_PASSWORD=%s\n" "$(env_quote "$POSTGRES_PASSWORD")"
     printf "PGRST_JWT_SECRET=%s\n" "$(env_quote "$PGRST_JWT_SECRET")"
-    # SV-AUD-013: raw JWT secret (app mints per-request tenant JWTs) + per-install
-    # authenticator password (consumed by the rendered postgres-init.sql).
-    printf "SECRETVAULT_PGRST_JWT_SECRET=%s\n" "$(env_quote "$SECRETVAULT_PGRST_JWT_SECRET")"
+    # SV-AUD-013: per-install authenticator password (consumed by the
+    # rendered postgres-init.sql). SECRETVAULT_PGRST_JWT_SECRET is written
+    # unconditionally above.
     printf "SV_AUTHENTICATOR_PASSWORD=%s\n" "$(env_quote "$SV_AUTHENTICATOR_PASSWORD")"
   fi
 } > "$ENV_TMP"
 
-# Atomic replace
+# Atomic replace (temp file is in the same directory)
 mv "$ENV_TMP" "$ENV_FILE"
 chmod 600 "$ENV_FILE"
 echo -e "${GREEN}✓ .env file created with restricted permissions and safe encoding.${RESET}"
+fi
+
+# SV-AUD-013: render the per-install authenticator password into an
+# UNTRACKED copy of the bundled postgres init SQL (the tracked template
+# keeps its placeholder so the checkout stays clean). Only here, after
+# .env is written and every confirmation above has passed.
+if [ "$BUNDLED_MODE" = true ]; then
+  sv_render_bundled_init "$PWD" "$SV_AUTHENTICATOR_PASSWORD" || true
+fi
 
 # ------------------------------------------------------------------------------
 # 9. Start Container Service & Health Verification
@@ -705,7 +1048,7 @@ echo -e "\n${BOLD}Starting SecretVault Docker stack...${RESET}"
 if [ "$BUNDLED_MODE" = true ]; then
   echo -e "${CYAN}(bundled mode: docker compose -f docker-compose.yml -f docker-compose.bundled.yml)${RESET}"
 fi
-"$DOCKER_COMPOSE_CMD" "${COMPOSE_FILES[@]}" up -d --build
+"${DOCKER_COMPOSE_CMD[@]}" "${COMPOSE_FILES[@]}" up -d --build
 
 echo -e "\n${BOLD}Verifying SecretVault health checks (/health/live then /health/ready)...${RESET}"
 # Bundled mode boots postgres -> migrate -> postgrest -> proxy -> app, so the
@@ -750,7 +1093,11 @@ if [ "$HEALTHY" = true ]; then
     echo -e "  externally reachable plaintext HTTP."
   fi
   echo -e "${YELLOW}IMPORTANT CREDENTIALS (SAVE/BACK UP THESE VALUES NOW):${RESET}"
-  echo -e "  Master Encryption Key: ${BOLD}${MASTER_KEY}${RESET}"
+  if [ -n "$MASTER_KEY" ]; then
+    echo -e "  Master Encryption Key: ${BOLD}${MASTER_KEY}${RESET}"
+  else
+    echo -e "  Master Encryption Key: ${CYAN}(supplied via the existing key-file setting in .env)${RESET}"
+  fi
   echo -e "  Initial Admin Password: ${BOLD}${ADMIN_PASS}${RESET}"
   echo -e "------------------------------------------------------------------------"
   echo -e "  ${CYAN}Next Step:${RESET} Run 'secretvault-mcp setup' on developer machines to"
@@ -758,7 +1105,7 @@ if [ "$HEALTHY" = true ]; then
   echo -e "${GREEN}========================================================================${RESET}\n"
 else
   echo -e "\n${RED}Error: SecretVault container started, but /health/ready check failed after $((MAX_ATTEMPTS * 2))s.${RESET}"
-  echo "Check container logs using: $DOCKER_COMPOSE_CMD ${COMPOSE_FILES[*]} logs secretvault-mcp"
+  echo "Check container logs using: ${DOCKER_COMPOSE_CMD[*]} ${COMPOSE_FILES[*]} logs secretvault-mcp"
   exit 1
 fi
 }
