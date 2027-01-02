@@ -24,7 +24,7 @@
     "bcryptjs": "^3.0.3",
     "express": "^5.3.0",
     "ipaddr.js": "^2.5.0",
-    "mcp-remote": "0.19.0",
+    "mcp-remote": "0.20.0",
     "otplib": "^13.6.0",
     "pg": "^8.23.1",
     "qrcode": "^1.5.4",
