@@ -19,6 +19,10 @@ done
 WORK="$(mktemp -d)"
 STUB_BIN="$WORK/stub-bin"
 mkdir -p "$STUB_BIN"
+# Isolate HOME so installer/upgrader writes (e.g. the server-only
+# `secretvault` shim) stay inside the sandbox, not the runner's real home.
+export HOME="$WORK/home"
+mkdir -p "$HOME"
 PASS_N=0
 FAIL_N=0
 
@@ -1381,6 +1385,130 @@ assert_ne "rel1 annotated tag obj != commit sha" "$REL_TAG_OBJ_SHA" "$REL_COMMIT
 assert_eq "rel1 install-server default release exits 0" "$rc" 0
 assert_eq "rel1 install-server checked out peeled commit" "$("$REAL_GIT" -C "$SB/rel-parent/app" rev-parse HEAD)" "$REL_COMMIT_SHA"
 assert_contains "rel1 install-server used releases/latest" "$SB/rel-srv-curl.log" "releases/latest"
+
+echo "== stage 2: server-only secretvault shim =="
+SHIM_WORK="$WORK/shim"
+mkdir -p "$SHIM_WORK/home/.local/bin" "$SHIM_WORK/server" "$SHIM_WORK/server2"
+cat > "$SHIM_WORK/server/upgrade-server.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$(dirname "$0")/stub-args.txt"
+EOF
+chmod +x "$SHIM_WORK/server/upgrade-server.sh"
+SHIM_SERVER_CANON="$(cd "$SHIM_WORK/server" && pwd -P)"
+SHIM_TARGET="$SHIM_WORK/home/.local/bin/secretvault"
+install_shim_for() {
+  # Clean PATH: a real 'secretvault' on the runner's PATH must not suppress
+  # the shim here (that case has its own test below).
+  ( HOME="$SHIM_WORK/home" bash -c 'export PATH=/usr/bin:/bin; . "$1"; sv_install_server_shim "$2"' _ "$REPO_ROOT/scripts/deploy-common.sh" "$1" > "$2" 2>&1 )
+}
+install_shim_for "$SHIM_WORK/server" "$SHIM_WORK/install.log"; rc=$?
+assert_eq "shim install rc" "$rc" "0"
+assert_file "shim installed" "$SHIM_TARGET"
+assert_contains "shim carries marker" "$SHIM_TARGET" "# secretvault-server-shim:1"
+assert_contains "shim points at server checkout" "$SHIM_TARGET" "SERVER_DIR=$SHIM_SERVER_CANON"
+bash -n "$SHIM_TARGET"; rc=$?
+assert_eq "shim is valid bash" "$rc" "0"
+# A foreign command at the same path must never be overwritten.
+printf '#!/bin/sh\necho hand-written\n' > "$SHIM_TARGET"
+install_shim_for "$SHIM_WORK/server" "$SHIM_WORK/foreign.log"; rc=$?
+assert_eq "shim foreign-command rc" "$rc" "0"
+assert_contains "shim foreign note" "$SHIM_WORK/foreign.log" "leaving it untouched"
+assert_contains "shim foreign content preserved" "$SHIM_TARGET" "hand-written"
+assert_not_contains "shim foreign not replaced" "$SHIM_TARGET" "secretvault-server-shim"
+# Our own marked shim is refreshed when the server dir changes.
+rm -f "$SHIM_TARGET"
+install_shim_for "$SHIM_WORK/server" "$SHIM_WORK/install.log"; rc=$?
+assert_eq "shim reinstall rc" "$rc" "0"
+install_shim_for "$SHIM_WORK/server2" "$SHIM_WORK/refresh.log"; rc=$?
+assert_eq "shim refresh rc" "$rc" "0"
+assert_contains "shim refreshed to new server" "$SHIM_TARGET" "SERVER_DIR=$(cd "$SHIM_WORK/server2" && pwd -P)"
+rm -f "$SHIM_TARGET"
+install_shim_for "$SHIM_WORK/server" "$SHIM_WORK/install.log"; rc=$?
+assert_eq "shim restore rc" "$rc" "0"
+# Flag translation against a stub upgrader that records its arguments.
+rm -f "$SHIM_WORK/server/stub-args.txt"
+"$SHIM_TARGET" update --yes > "$SHIM_WORK/run-yes.log" 2>&1; rc=$?
+assert_eq "shim --yes rc" "$rc" "0"
+assert_contains "shim --yes passes --dir" "$SHIM_WORK/server/stub-args.txt" "--dir"
+assert_contains "shim --yes passes server dir" "$SHIM_WORK/server/stub-args.txt" "$SHIM_SERVER_CANON"
+assert_contains "shim --yes passes --yes" "$SHIM_WORK/server/stub-args.txt" "--yes"
+rm -f "$SHIM_WORK/server/stub-args.txt"
+"$SHIM_TARGET" update --check > "$SHIM_WORK/run-check.log" 2>&1; rc=$?
+assert_eq "shim --check rc" "$rc" "0"
+assert_contains "shim --check maps to --dry-run" "$SHIM_WORK/server/stub-args.txt" "--dry-run"
+rm -f "$SHIM_WORK/server/stub-args.txt"
+"$SHIM_TARGET" update --component client > "$SHIM_WORK/run-client.log" 2>&1; rc=$?
+assert_ne "shim --component client refused" "$rc" "0"
+assert_no_file "shim --component client never runs upgrader" "$SHIM_WORK/server/stub-args.txt"
+rm -f "$SHIM_WORK/server/stub-args.txt"
+"$SHIM_TARGET" update --version aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --yes > "$SHIM_WORK/run-version.log" 2>&1; rc=$?
+assert_eq "shim --version rc" "$rc" "0"
+assert_contains "shim --version maps to --ref" "$SHIM_WORK/server/stub-args.txt" "--ref"
+assert_contains "shim --version passes sha" "$SHIM_WORK/server/stub-args.txt" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+rm -f "$SHIM_WORK/server/stub-args.txt"
+"$SHIM_TARGET" update > "$SHIM_WORK/run-bare.log" 2>&1; rc=$?
+assert_eq "shim bare update rc" "$rc" "0"
+assert_eq "shim bare update leaves dir to picker" "$(tr -d '[:space:]' < "$SHIM_WORK/server/stub-args.txt")" ""
+"$SHIM_TARGET" > "$SHIM_WORK/run-bare-command.log" 2>&1; rc=$?
+assert_eq "shim non-update command rc" "$rc" "1"
+assert_contains "shim non-update explains server-only" "$SHIM_WORK/run-bare-command.log" "server-only install"
+# Blocker: a client CLI outside ~/.local/bin must not be shadowed — with any
+# other 'secretvault' on PATH the shim is not created at all.
+mkdir -p "$SHIM_WORK/global-bin"
+printf '#!/bin/sh\necho real-client\n' > "$SHIM_WORK/global-bin/secretvault"
+chmod +x "$SHIM_WORK/global-bin/secretvault"
+rm -f "$SHIM_TARGET"
+( HOME="$SHIM_WORK/home" bash -c 'export PATH="$1:/usr/bin:/bin"; . "$2"; sv_install_server_shim "$3"' _ "$SHIM_WORK/global-bin" "$REPO_ROOT/scripts/deploy-common.sh" "$SHIM_WORK/server" > "$SHIM_WORK/shadow.log" 2>&1 ); rc=$?
+assert_eq "shim shadow-skip rc" "$rc" "0"
+assert_no_file "shim not created when another secretvault is on PATH" "$SHIM_TARGET"
+assert_contains "shim shadow-skip note" "$SHIM_WORK/shadow.log" "skipping the server shim"
+# Blocker: install-client.sh must treat the marked shim as "no client"
+# (detect returns 1/absent, not 2/unknown) so the install replaces it.
+sed -n '/^  detect_installed_commit()/,/^  }$/p' "$REPO_ROOT/install-client.sh" > "$SHIM_WORK/detect.sh"
+mkdir -p "$SHIM_WORK/cli-home/.local/bin"
+install_shim_for "$SHIM_WORK/server" "$SHIM_WORK/install.log"; rc=$?
+assert_eq "shim reinstall after shadow test rc" "$rc" "0"
+cp "$SHIM_TARGET" "$SHIM_WORK/cli-home/.local/bin/secretvault"
+( export HOME="$SHIM_WORK/cli-home"; . "$SHIM_WORK/detect.sh"; detect_installed_commit >/dev/null 2>&1 ); rc=$?
+assert_eq "install-client detect treats shim as no client" "$rc" "1"
+printf '#!/bin/sh\necho hand-written\n' > "$SHIM_WORK/cli-home/.local/bin/secretvault"
+( export HOME="$SHIM_WORK/cli-home"; . "$SHIM_WORK/detect.sh"; detect_installed_commit >/dev/null 2>&1 ); rc=$?
+assert_eq "install-client detect still unknown for foreign bin" "$rc" "2"
+# Non-blocker fix: the shim temp file comes from mktemp, never a predictable $$ name.
+assert_not_contains "shim temp is not predictable" "$REPO_ROOT/scripts/deploy-common.sh" '.secretvault-shim.$$.tmp'
+assert_contains "shim temp uses mktemp" "$REPO_ROOT/scripts/deploy-common.sh" 'mktemp "$bin_dir/.secretvault-shim.XXXXXX"'
+# Blocker: running as root against another user's HOME must skip the shim
+# without creating ~/.local (root would own it, locking the user out).
+# id/stat are stubbed because the suite runs unprivileged; the guard reads
+# exactly `id -u` and `stat %u $HOME`, so the stubs decide both answers.
+SHIM_ROOT_HOME="$SHIM_WORK/root-home"
+SHIM_ROOT_STUB="$SHIM_WORK/root-stub-bin"
+mkdir -p "$SHIM_ROOT_HOME" "$SHIM_ROOT_STUB"
+cat > "$SHIM_ROOT_STUB/id" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = "-u" ] && { echo 0; exit 0; }
+echo "stub id: only -u is supported" >&2; exit 1
+EOF
+cat > "$SHIM_ROOT_STUB/stat" <<EOF
+#!/usr/bin/env bash
+for _a in "\$@"; do
+  if [ "\$_a" = "$SHIM_ROOT_HOME" ]; then echo 1000; exit 0; fi
+done
+exec "$(command -v stat)" "\$@"
+EOF
+chmod +x "$SHIM_ROOT_STUB/id" "$SHIM_ROOT_STUB/stat"
+( HOME="$SHIM_ROOT_HOME" bash -c 'export PATH="$1:/usr/bin:/bin"; . "$2"; sv_install_server_shim "$3"' _ "$SHIM_ROOT_STUB" "$REPO_ROOT/scripts/deploy-common.sh" "$SHIM_WORK/server" > "$SHIM_WORK/root-skip.log" 2>&1 ); rc=$?
+assert_eq "shim root/other-owner rc" "$rc" "0"
+assert_contains "shim root/other-owner note" "$SHIM_WORK/root-skip.log" "running as root but HOME"
+assert_contains "shim root/other-owner says skipping" "$SHIM_WORK/root-skip.log" "skipping the 'secretvault update' shim"
+assert_no_file "shim root/other-owner creates no .local" "$SHIM_ROOT_HOME/.local"
+# A normal user is unaffected even under umask 077: the guard is root-only,
+# so the shim still installs into their own HOME.
+SHIM_UMASK_HOME="$SHIM_WORK/umask-home"
+mkdir -p "$SHIM_UMASK_HOME"
+( HOME="$SHIM_UMASK_HOME" bash -c 'umask 077; export PATH=/usr/bin:/bin; . "$1"; sv_install_server_shim "$2"' _ "$REPO_ROOT/scripts/deploy-common.sh" "$SHIM_WORK/server2" > "$SHIM_WORK/umask.log" 2>&1 ); rc=$?
+assert_eq "shim normal user umask 077 rc" "$rc" "0"
+assert_file "shim normal user umask 077 installs" "$SHIM_UMASK_HOME/.local/bin/secretvault"
 
 echo ""
 echo "passed: $PASS_N  failed: $FAIL_N"

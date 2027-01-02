@@ -13,7 +13,7 @@ SecretVault CLI supports both `secretvault` and `securevault` command names:
 secretvault
 # (or securevault)
 
-# Update CLI binaries from the latest main commit
+# Update whatever is installed (server first, then client)
 secretvault update
 # (or securevault update)
 
@@ -107,25 +107,93 @@ Without `--env`, the injected env var name equals the secret name exactly as typ
 
 ---
 
-## 5. CLI Auto-Updater (`secretvault update`)
+## 5. Unified Updater (`secretvault update`)
 
-Update your CLI binaries to the latest GitHub Release at any time:
+One command updates whatever is installed on the host: a source-checkout
+server (via the existing `upgrade-server.sh`, which owns all server rules)
+first, then the client CLI. Server-only hosts get the same command from a
+small shim the server installer/upgrader places at
+`~/.local/bin/secretvault` (marked `secretvault-server-shim:`; it never
+overwrites a command SecretVault did not write).
 
 ```bash
 secretvault update
 ```
 
-The auto-updater resolves the latest GitHub Release tag (including annotated tags) to an immutable commit and compares it with the installed commit before downloading or rebuilding. If the installed commit is already ahead of the latest release, it says so and makes no changes (pass `SECRETVAULT_UPDATE_REF=<40-char-commit-sha>` to target a specific commit). If release lookup fails or is rate-limited, it stops with a clear error and never falls back to `main`. If they match, it still refreshes the generated MCP launcher in place and exits without downloading, reinstalling, or rebuilding. When a newer commit exists, it downloads the installer from that exact commit and runs it non-interactively; the installer preserves the local credential file and developer-tool configurations and does not print or reconfigure credential values. After a successful non-interactive install, the installer invokes the newly installed CLI's internal launcher-refresh entry point. A refresh failure prints a clear warning and does not fail the install; re-run `secretvault update` or `secretvault setup` to repair the launcher. The refresh updates the generated MCP launcher (`~/.secretvault/mcp-launcher.sh`, or `~/.secretvault/mcp-launcher.cjs` on Windows) so its pinned `mcp-remote` version tracks the client release, and migrates legacy generated launchers (inline `--header` and older fail-open `--header-file` forms) to the canonical key-safe form in a single update while preserving their server URL and flags. Each launcher start reads `~/.secretvault/mcp-credential.key` and atomically writes a mode-`0600` header file at `~/.secretvault/mcp-headers.txt` (Windows has no POSIX file modes and relies on user-profile ACLs), then passes `--header-file`, so the key never appears in any process's argument list. The MCP launcher reads `~/.secretvault/mcp-credential.key` and the CLI reads `~/.secretvault/credential.json`, so both files need the new key when rotating it; the next launcher start rebuilds the header file. The simplest way is to re-run `secretvault setup`, answer `n` to keeping existing credentials, and leave the Client Key prompt blank to log in and provision a new key, which rewrites both files.
+With no arguments at a terminal it shows what was found — server folder
+and client — with current → target commits, then asks you to confirm,
+pick a server when several exist, type a different server folder, or quit
+(`q`). The same screen is used on client-only hosts (typing a folder there
+adds that server). Declining changes nothing.
 
-This command updates the CLI only. Use [`docs/upgrade.md`](upgrade.md) to
-upgrade a SecretVault server.
+Flags for scripts and AI assistants:
 
-The installed commit is recorded at `~/.local/share/secretvault-cli/current-commit`. Existing installs created by the persistent-runtime installer can also be recognized from their runtime path, so the first no-op update does not need to rebuild them.
+| Flag | Meaning |
+|---|---|
+| `--component auto\|server\|client\|both` | What to update (default `auto`: whatever is installed; `both` fails before changing anything if either is missing) |
+| `--version <commit-sha\|tag>` | Target release instead of the latest GitHub Release (e.g. `v0.2.1`); bare `secretvault --version` still prints the installed version |
+| `--server-dir <path>` | Server source-checkout folder (also honored: `SECRETVAULT_SERVER_DIR`) |
+| `--check` | Report detected installs and from/to versions; change nothing. Exits 0 when detection succeeds (even if an update is available); exits 1 for unreadable installs, a missing requested component, or a diverged client |
+| `--dry-run` | Validate the plan only (server `--dry-run`; client compare only); change nothing |
+| `--yes` | Skip confirmation; required without a terminal — with no TTY and no `--yes`, nothing is changed |
 
-To update from a specific verified commit instead of the latest GitHub Release:
+With several server installs and no `--server-dir`, scripted runs stop and
+list them instead of guessing. An install that exists but cannot be read
+is reported as unreadable with a sudo hint (`sudo secretvault update`, or
+run as the owning user) — never as absent — and nothing runs.
+
+Registry-image (dist) servers are detected but not updated by this
+command; it prints the registry procedure (`docker compose pull`/`up -d`
+after pinning `SECRETVAULT_IMAGE`/`SECRETVAULT_DIGEST` in `.env`).
+See [`docs/upgrade.md`](upgrade.md).
+
+### Client rules (unchanged)
+
+The client leg resolves the latest GitHub Release tag (including annotated
+tags) to an immutable commit — the same target as the server leg — and
+compares it with the installed commit before downloading or rebuilding. If
+the installed commit is already ahead of the latest release, it says so and
+makes no changes. If release lookup fails or is rate-limited, it stops with
+a clear error and never falls back to `main`. If they match, it still
+refreshes the generated MCP launcher in place and exits without
+downloading, reinstalling, or rebuilding. When a newer commit exists, it
+downloads the installer from that exact commit and runs it
+non-interactively; the installer preserves the local credential file and
+developer-tool configurations and does not print or reconfigure credential
+values. After a successful non-interactive install, the installer invokes
+the newly installed CLI's internal launcher-refresh entry point. A refresh
+failure prints a clear warning and does not fail the install; re-run
+`secretvault update` or `secretvault setup` to repair the launcher. The
+refresh updates the generated MCP launcher
+(`~/.secretvault/mcp-launcher.sh`, or `~/.secretvault/mcp-launcher.cjs` on
+Windows) so its pinned `mcp-remote` version tracks the client release, and
+migrates legacy generated launchers (inline `--header` and older fail-open
+`--header-file` forms) to the canonical key-safe form in a single update
+while preserving their server URL and flags. Each launcher start reads
+`~/.secretvault/mcp-credential.key` and atomically writes a mode-`0600`
+header file at `~/.secretvault/mcp-headers.txt` (Windows has no POSIX file
+modes and relies on user-profile ACLs), then passes `--header-file`, so the
+key never appears in any process's argument list. The MCP launcher reads
+`~/.secretvault/mcp-credential.key` and the CLI reads
+`~/.secretvault/credential.json`, so both files need the new key when
+rotating it; the next launcher start rebuilds the header file. The simplest
+way is to re-run `secretvault setup`, answer `n` to keeping existing
+credentials, and leave the Client Key prompt blank to log in and provision
+a new key, which rewrites both files.
+
+The client installed commit is recorded at
+`~/.local/share/secretvault-cli/current-commit`. Existing installs created
+by the persistent-runtime installer can also be recognized from their
+runtime path, so the first no-op update does not need to rebuild them.
+
+To update from a specific verified commit instead of the latest GitHub
+Release, pass `--version <40-char-commit-sha>` or:
 
 ```bash
 SECRETVAULT_UPDATE_REF=0123456789abcdef0123456789abcdef01234567 secretvault update
 ```
 
-The update command requires `git` when installing from an immutable commit. The installer refuses mutable release refs without an archive checksum.
+The update command requires `git` when installing from an immutable
+commit. The installer refuses mutable release refs without an archive
+checksum. The interactive menu's update entry remains client-only; use
+`secretvault update` for the unified server + client flow.

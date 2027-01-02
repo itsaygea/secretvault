@@ -1016,6 +1016,7 @@ main() {
     heal_legacy_bundled_init
     render_bundled_init_sql
     deploy_release
+    sv_install_server_shim "$APP_DIR" || warn "could not install the 'secretvault update' shim; re-run the upgrade later to add it"
     ok "deployment re-applied and verified at ${RELEASE_REF:0:12}…"
     exit 0
   fi
@@ -1053,6 +1054,7 @@ main() {
   fi
   render_bundled_init_sql
   deploy_release
+  sv_install_server_shim "$APP_DIR" || warn "could not install the 'secretvault update' shim; re-run the upgrade later to add it"
 
   echo -e "${GREEN}========================================================================${RESET}"
   echo -e "${GREEN}       SecretVault server update completed successfully                 ${RESET}"

@@ -208,7 +208,7 @@ export async function handleInteractiveMenu(): Promise<void> {
       console.log("  [4] ❌ Delete Secret");
       console.log("  [5] 🚀 Run Stdio Command (Zero-Leak)");
       console.log("  [6] ⚙️ Re-run Setup Wizard");
-      console.log("  [7] ⬆️ Update SecretVault CLI");
+      console.log("  [7] ⬆️ Update SecretVault CLI (client only; see 'secretvault update' for server + client)");
       console.log("  [8] 🚪 Exit\n");
 
       const choice = await promptInput(rl, "Enter choice [1-8]", "1");

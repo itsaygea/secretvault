@@ -64,6 +64,23 @@ SECRETVAULT_DIGEST=sha256:<digest-from-the-published-image>
 
 ## Source checkout upgrade
 
+### One command everywhere: `secretvault update`
+
+Wherever the `secretvault` command exists — a client install, a server
+checkout with the built CLI, or a server-only host with the installer shim
+at `~/.local/bin/secretvault` — this updates whatever is installed:
+source-checkout server first (by calling `upgrade-server.sh`, which keeps
+all server rules below), then the client. At a terminal with no arguments
+it shows the detected server folder and client with current → target
+versions and lets you confirm, pick another install, or type a server
+folder. Scripts/AI use `--component auto|server|client|both`, `--version`,
+`--check`, `--dry-run`, `--yes`, and `--server-dir`; with no terminal and
+no `--yes` it changes nothing. An install that exists but cannot be read
+is reported with a `sudo secretvault update` hint, never as absent.
+Registry-image (dist) servers are detected and reported with the registry
+procedure below instead of being updated here. See the
+[CLI guide](cli.md#5-unified-updater-secretvault-update).
+
 ### Automated server updater
 
 For a normal source-checkout deployment, use the checked-in updater. It resolves
@@ -145,6 +162,15 @@ terminal and no `--yes` the updater exits clearly without changing anything.
 
 Registry-image deployments are intentionally not handled by this source updater;
 use the registry-image procedure below so the image digest remains explicit.
+`secretvault update` detects them and prints that procedure instead.
+
+On every successful install or upgrade the server installer/upgrader also
+installs or refreshes the marked `secretvault update` shim at
+`~/.local/bin/secretvault` (only when the file there is absent or carries
+the SecretVault shim mark — a foreign command is left untouched), so
+server-only hosts get the one-command updater too. An already-current
+server gets the shim by re-running the upgrade (`bash upgrade-server.sh
+--yes`), which re-applies the release and installs it.
 
 From the directory containing the existing checkout:
 
