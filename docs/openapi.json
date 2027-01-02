@@ -3,7 +3,7 @@
   "jsonSchemaDialect": "https://json-schema.org/draft/2020-12/schema",
   "info": {
     "title": "SecretVault Management API",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Versioned management and metadata contract for the SecretVault credentialed egress gateway. The generic proxy is documented separately because upstream response bodies are not typed by SecretVault."
   },
   "servers": [

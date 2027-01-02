@@ -584,7 +584,7 @@ check_git_state() {
     die "$APP_DIR is not a Git checkout; the safe updater will not overwrite a non-Git deployment"
   require_command git
   [ -n "$(git -C "$APP_DIR" branch --show-current)" ] || \
-    die "deployment checkout is detached; check it out on a release branch before upgrading"
+    die "deployment checkout is detached; no changes were made. Create branch 'main' at the current commit with: git -C \"$APP_DIR\" checkout -b main"
 
   if ! git -C "$APP_DIR" diff --cached --quiet; then
     die "tracked changes are present in $APP_DIR; commit or stash them before upgrading"
@@ -766,10 +766,12 @@ backup_all() {
 
 fetch_release() {
   notice "Fetching immutable release ${RELEASE_REF:0:12}…"
-  # Full fetch (no --depth): a depth-1 FETCH_HEAD has no parents locally, so
-  # fast-forward merging a merge-commit release fails as "unrelated
-  # histories", and the shallow fetch re-shallows a complete checkout.
-  GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" fetch --no-tags "$UPDATE_REPOSITORY_URL" "$RELEASE_REF"
+  # Unshallow older shallow clones so grafted commits do not break merge-base / --ff-only.
+  local -a fetch_args=(--no-tags)
+  if [ "$(git -C "$APP_DIR" rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
+    fetch_args+=(--unshallow)
+  fi
+  GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" fetch "${fetch_args[@]}" "$UPDATE_REPOSITORY_URL" "$RELEASE_REF"
   local fetched=""
   fetched="$(git -C "$APP_DIR" rev-parse FETCH_HEAD)"
   [ "$fetched" = "$RELEASE_REF" ] || die "fetched commit did not match the requested immutable release"

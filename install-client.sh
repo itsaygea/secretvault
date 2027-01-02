@@ -5,12 +5,10 @@
 # Supports:
 # curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-client.sh | bash
 #
-# Supply-chain hardening (SV-AUD-012): for a verified install, export
-#   SECRETVAULT_RELEASE_TAG=<git tag or 40-char commit SHA>
-#   SECRETVAULT_TARBALL_SHA256=<sha256 of the source tarball>
-# A 40-char commit SHA is immutable when git is available. Mutable refs and
-# archive downloads require the checksum; without either value this falls back
-# to `main` and prints a warning.
+# Supply-chain hardening (SV-AUD-012): for an immutable install, pass
+#   --ref <40-char commit SHA>
+# or export SECRETVAULT_RELEASE_TAG=<40-char commit SHA>. Requires git.
+# Without either value this falls back to `main` and prints a warning.
 # ==============================================================================
 
 set -euo pipefail
@@ -23,35 +21,40 @@ main() {
   RED="\033[1;31m"
   RESET="\033[0m"
 
-  VERSION="v0.1.11"
+  VERSION="v0.2.0"
 
-  # SV-AUD-012: fail-closed SHA-256 verification (see install-server.sh).
-  verify_sha256() {
-    local file="$1"
-    local expected="$2"
-    if [ -z "$expected" ]; then
-      echo -e "${RED}Integrity verification requested but no checksum was provided. Aborting (fail-closed).${RESET}" >&2
+  if [ -n "${SECRETVAULT_TARBALL_SHA256+x}" ]; then
+    echo -e "${RED}Error: SECRETVAULT_TARBALL_SHA256 is not supported (tarball installs were removed); use --ref <40-char-commit-sha> with git instead.${RESET}" >&2
+    exit 1
+  fi
+
+  CLI_REF=""
+  SETUP_ARGS=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --ref)
+        [ "$#" -ge 2 ] || { echo -e "${RED}Error: --ref requires a 40-character commit SHA.${RESET}" >&2; exit 1; }
+        CLI_REF="$2"
+        shift 2
+        ;;
+      --ref=*)
+        CLI_REF="${1#--ref=}"
+        [ -n "$CLI_REF" ] || { echo -e "${RED}Error: --ref requires a 40-character commit SHA.${RESET}" >&2; exit 1; }
+        shift
+        ;;
+      *)
+        SETUP_ARGS+=("$1")
+        shift
+        ;;
+    esac
+  done
+  if [ -n "$CLI_REF" ]; then
+    if [[ ! "$CLI_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      echo -e "${RED}Error: --ref must be an exact 40-character commit SHA; mutable refs are refused.${RESET}" >&2
       exit 1
     fi
-    if [ ! -f "$file" ]; then
-      echo -e "${RED}Integrity verification failed: ${file} not found. Aborting (fail-closed).${RESET}" >&2
-      exit 1
-    fi
-    local actual=""
-    if command -v sha256sum &>/dev/null; then
-      actual=$(sha256sum "$file" | awk '{print $1}')
-    elif command -v shasum &>/dev/null; then
-      actual=$(shasum -a 256 "$file" | awk '{print $1}')
-    else
-      echo -e "${RED}No sha256sum/shasum available to verify artifact integrity. Aborting (fail-closed).${RESET}" >&2
-      exit 1
-    fi
-    if [ "$actual" != "$expected" ]; then
-      echo -e "${RED}Integrity verification FAILED for ${file}: expected ${expected}, got ${actual}. Aborting (fail-closed).${RESET}" >&2
-      exit 1
-    fi
-    echo -e "${GREEN}✓ Integrity verified (sha256 ${actual:0:16}…).${RESET}"
-  }
+    CLI_REF="$(printf '%s' "$CLI_REF" | tr '[:upper:]' '[:lower:]')"
+  fi
 
   echo -e "${CYAN}"
   echo "════════════════════════════════════════════════════════════════════════"
@@ -71,6 +74,11 @@ main() {
     exit 1
   fi
 
+  if ! command -v git &>/dev/null; then
+    echo -e "${RED}Error: git is required to install SecretVault CLI. Install git and re-run.${RESET}" >&2
+    exit 1
+  fi
+
   echo -e "${GREEN}✓ Node.js $(node -v) detected.${RESET}\n"
 
   # 2. Launch Client Setup Wizard
@@ -82,57 +90,23 @@ main() {
   }
   trap cleanup EXIT
 
-  # SV-AUD-012: prefer an immutable release ref over mutable `main`.
-  RELEASE_REF="${SECRETVAULT_RELEASE_TAG:-main}"
-  EXPECTED_SHA256="${SECRETVAULT_TARBALL_SHA256:-}"
-  ARCHIVE_REF="$RELEASE_REF"
-  if [ "$RELEASE_REF" = "main" ]; then
-    ARCHIVE_REF="refs/heads/main"
-  fi
+  # SV-AUD-012: prefer an immutable 40-char commit SHA (--ref or
+  # SECRETVAULT_RELEASE_TAG) over mutable `main`.
+  RELEASE_REF="${CLI_REF:-${SECRETVAULT_RELEASE_TAG:-main}}"
 
+  echo -e "${CYAN}Cloning repository...${RESET}"
   if [ "$RELEASE_REF" = "main" ]; then
-    echo -e "${YELLOW}WARNING (SV-AUD-012): SECRETVAULT_RELEASE_TAG not set — fetching mutable 'main'. Set SECRETVAULT_RELEASE_TAG and SECRETVAULT_TARBALL_SHA256 for a verified, immutable install.${RESET}"
-  else
+    echo -e "${YELLOW}WARNING (SV-AUD-012): --ref / SECRETVAULT_RELEASE_TAG not set — fetching mutable 'main'. Pass --ref <40-char-commit-sha> for an immutable install.${RESET}"
+    git clone --depth 1 --branch "$RELEASE_REF" https://github.com/itsaygea/secretvault.git "$TMP_DIR" &>/dev/null
+  elif [[ "$RELEASE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    RELEASE_REF="$(printf '%s' "$RELEASE_REF" | tr '[:upper:]' '[:lower:]')"
     echo -e "${GREEN}Fetching immutable release ref '${RELEASE_REF}'.${RESET}"
-  fi
-
-  # A supplied checksum takes precedence over the transport. This prevents the
-  # git path from silently ignoring SECRETVAULT_TARBALL_SHA256.
-  if [ -n "$EXPECTED_SHA256" ]; then
-    echo -e "${CYAN}Downloading and verifying repository archive...${RESET}"
-    mkdir -p "$TMP_DIR"
-    TARBALL="$(mktemp)"
-    trap 'rm -f "$TARBALL"; rm -rf "$TMP_DIR"' EXIT
-    curl -fsSL "https://github.com/itsaygea/secretvault/archive/${ARCHIVE_REF}.tar.gz" -o "$TARBALL"
-    verify_sha256 "$TARBALL" "$EXPECTED_SHA256"
-    tar -xz -C "$TMP_DIR" --strip-components=1 -f "$TARBALL"
-    rm -f "$TARBALL"
-  elif command -v git &>/dev/null; then
-    echo -e "${CYAN}Cloning repository...${RESET}"
-    if printf '%s' "$RELEASE_REF" | grep -Eq '^[0-9a-f]{40}$'; then
-      git clone --depth 1 https://github.com/itsaygea/secretvault.git "$TMP_DIR" &>/dev/null
-      git -C "$TMP_DIR" fetch --depth 1 origin "$RELEASE_REF" &>/dev/null
-      git -C "$TMP_DIR" checkout "$RELEASE_REF" &>/dev/null
-    elif [ "$RELEASE_REF" != "main" ]; then
-      echo -e "${RED}Mutable release ref '${RELEASE_REF}' requires SECRETVAULT_TARBALL_SHA256 — refusing to install unverified.${RESET}" >&2
-      exit 1
-    else
-      git clone --depth 1 --branch "$RELEASE_REF" https://github.com/itsaygea/secretvault.git "$TMP_DIR" &>/dev/null
-    fi
+    git clone --depth 1 https://github.com/itsaygea/secretvault.git "$TMP_DIR" &>/dev/null
+    git -C "$TMP_DIR" fetch --depth 1 origin "$RELEASE_REF" &>/dev/null
+    git -C "$TMP_DIR" checkout "$RELEASE_REF" &>/dev/null
   else
-    echo -e "${CYAN}Downloading repository archive...${RESET}"
-    mkdir -p "$TMP_DIR"
-    TARBALL="$(mktemp)"
-    trap 'rm -f "$TARBALL"; rm -rf "$TMP_DIR"' EXIT
-    curl -fsSL "https://github.com/itsaygea/secretvault/archive/${ARCHIVE_REF}.tar.gz" -o "$TARBALL"
-    if [ -n "$EXPECTED_SHA256" ]; then
-      verify_sha256 "$TARBALL" "$EXPECTED_SHA256"
-    elif [ "$RELEASE_REF" != "main" ]; then
-      echo -e "${RED}Immutable ref '${RELEASE_REF}' requested without SECRETVAULT_TARBALL_SHA256 — refusing to install unverified. Aborting (fail-closed).${RESET}" >&2
-      exit 1
-    fi
-    tar -xz -C "$TMP_DIR" --strip-components=1 -f "$TARBALL"
-    rm -f "$TARBALL"
+    echo -e "${RED}Error: release ref '${RELEASE_REF}' must be an exact 40-character commit SHA; mutable refs are refused.${RESET}" >&2
+    exit 1
   fi
 
   cd "$TMP_DIR"
@@ -235,11 +209,11 @@ main() {
       return 0
     fi
     if command -v secretvault &>/dev/null; then
-      secretvault setup "$@" < /dev/tty
+      secretvault setup ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} < /dev/tty
     elif command -v secretvault-mcp &>/dev/null; then
-      secretvault-mcp setup "$@" < /dev/tty
+      secretvault-mcp setup ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} < /dev/tty
     else
-      node packages/mcp-server/dist/index.js setup "$@" < /dev/tty
+      node packages/mcp-server/dist/index.js setup ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"} < /dev/tty
     fi
   else
     if [ "${SECRETVAULT_NON_INTERACTIVE:-0}" = "1" ]; then
@@ -248,11 +222,11 @@ main() {
       return 0
     fi
     if command -v secretvault &>/dev/null; then
-      secretvault setup "$@"
+      secretvault setup ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"}
     elif command -v secretvault-mcp &>/dev/null; then
-      secretvault-mcp setup "$@"
+      secretvault-mcp setup ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"}
     else
-      node packages/mcp-server/dist/index.js setup "$@"
+      node packages/mcp-server/dist/index.js setup ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"}
     fi
   fi
 }

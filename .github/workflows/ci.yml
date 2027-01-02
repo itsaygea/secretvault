@@ -40,6 +40,9 @@ jobs:
       - name: Check OpenAPI drift
         run: npm run check:openapi-drift
 
+      - name: Check version drift
+        run: npm run check:version-drift
+
       - name: Run tests
         run: npm test
 
@@ -94,6 +97,11 @@ jobs:
           name: sbom-image-cyclonedx
           path: reports/sbom-image.cdx.json
           if-no-files-found: error
+
+  install-upgrade-smoke:
+    name: Install and upgrade smoke test
+    needs: quality
+    uses: ./.github/workflows/install-upgrade-smoke.yml
 
   docker-e2e:
     name: Docker Compose end-to-end smoke test

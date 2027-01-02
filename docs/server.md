@@ -17,7 +17,7 @@ The installer prompts for your PostgreSQL connection string, auto-generates a 32
 ### Server upgrades
 
 For an existing source checkout, the safe updater backs up the environment,
-project tree, and PostgreSQL before fetching an immutable release. It detects
+project tree, and PostgreSQL before fetching an immutable commit. It detects
 bundled versus external/shared/HA PostgreSQL and verifies readiness after the
 Compose rebuild:
 

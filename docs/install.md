@@ -19,6 +19,7 @@ who already run that infrastructure.
 Before installing SecretVault, ensure you have:
 
 - **Docker** 20.10+ & **Docker Compose** v2.0+ installed on your host server.
+- **Git** (required by the automated installers; the no-git tarball download fallback has been removed).
 - **Database backend**: Either the bundled PostgreSQL stack (recommended for
   most users) or an existing Supabase/managed/shared/HA PostgreSQL instance.
   External backends additionally need:
@@ -47,9 +48,17 @@ Deploy SecretVault with interactive guided prompts for master keys, admin passwo
 curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-server.sh | bash
 ```
 
+To pin the installer to an exact commit instead of following `main`, pass `--ref <40-char-commit-sha>` (the same flag works with `install-client.sh` and `upgrade-server.sh`). Git is required.
+
+From the deployment directory, running the installer again starts
+reconfiguration. If launched elsewhere, enter the existing install's directory
+when asked. It creates a timestamped, mode-`0600` backup beside `.env`, then
+updates the existing file in place while preserving comments and unknown
+settings.
+
 ---
 
-### Option B: Pull the Published Registry Image (Recommended for Production)
+### Option B: Registry Image Deployment (Requires a Published Image)
 
 Download the base Compose file, the distribution overlay, and the environment
 template — **no source checkout or build required**. The distribution overlay
@@ -70,10 +79,13 @@ Pin the exact image you want to run by setting these in `.env` (or your
 shell). A digest pins immutable bytes and is immune to tag retagging:
 
 ```env
-SECRETVAULT_IMAGE=ghcr.io/itsaygea/secretvault:<release-version>
+SECRETVAULT_IMAGE=ghcr.io/itsaygea/secretvault:<published-image-tag>
 # strongly recommended — pin the digest too:
-SECRETVAULT_DIGEST=sha256:<digest-from-the-release>
+SECRETVAULT_DIGEST=sha256:<digest-from-the-published-image>
 ```
+
+This path requires a published version tag and digest. The repository has no
+tagged releases yet, so use Option A or C until a versioned image is published.
 
 Then bring it up with the distribution overlay:
 
@@ -119,6 +131,8 @@ Run the installer and choose backend **1) Bundled Local PostgreSQL**:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-server.sh | bash
 ```
+
+To pin the installer to an exact commit instead of following `main`, pass `--ref <40-char-commit-sha>` (the same flag works with `install-client.sh` and `upgrade-server.sh`). Git is required.
 
 In bundled mode the installer:
 

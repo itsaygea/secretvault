@@ -1,7 +1,8 @@
 # SecretVault Upgrade Guide
 
-This guide upgrades an existing SecretVault deployment to the current release
-without changing the encryption master key or deleting existing data.
+This guide upgrades an existing SecretVault deployment to a newer source
+revision or container image without changing the encryption master key or
+deleting existing data.
 
 ## Before you upgrade
 
@@ -31,9 +32,9 @@ not need the host tools.
 3. Do not generate a new master key during an application upgrade. Keep the
    existing `SECRETVAULT_MASTER_KEY` exactly as it is.
 
-## Required configuration for this release
+## Required configuration for the current server code
 
-The current release enforces tenant isolation through PostgREST. Before
+The current server code enforces tenant isolation through PostgREST. Before
 starting the new container, add the raw JWT signing secret used by PostgREST:
 
 ```env
@@ -57,8 +58,8 @@ Distribution (prebuilt-image) deployments additionally require **both** image
 variables — the distribution Compose file refuses to start without them:
 
 ```env
-SECRETVAULT_IMAGE=ghcr.io/itsaygea/secretvault:<release-version>
-SECRETVAULT_DIGEST=sha256:<digest-from-the-release>
+SECRETVAULT_IMAGE=ghcr.io/itsaygea/secretvault:<published-image-tag>
+SECRETVAULT_DIGEST=sha256:<digest-from-the-published-image>
 ```
 
 ## Source checkout upgrade
@@ -81,12 +82,12 @@ bash upgrade-server.sh --yes
 The updater detects bundled PostgreSQL, external PostgreSQL (including shared or
 HA PostgreSQL), and the Caddy overlay. It never enables the bundled overlay for
 an external database. Untracked files are preserved unless the requested Git
-release would overwrite one. Arbitrary tracked edits are refused; if a prior
-rsync already placed the exact requested release on disk, the updater adopts
+ref would overwrite one. Arbitrary tracked edits are refused; if a prior
+rsync already placed the exact requested commit on disk, the updater adopts
 the Git metadata without overwriting files. Backups (`.env`, project tree,
 database, globals, and a `SHA256SUMS` manifest) are written beside the
 deployment in a timestamped directory before any change on every path,
-including when the deployment is already at the requested release and is being
+including when the deployment is already at the requested commit and is being
 re-applied. The updater does not print `.env` or database values. Nothing on
 disk (lock file, backup directory, `.env`, or checkout) is created before the
 confirmation prompt; declining or pressing Ctrl-C leaves no trace.
@@ -113,7 +114,7 @@ detects real SecretVault installs in the current directory, the running
 SecretVault containers' Compose working directory, and common locations such
 as `/opt/secretvault` (ignoring unrelated Compose projects and reporting
 unreadable locations as unreadable), shows each folder with its database mode
-and current commit next to the target release, and asks you to confirm the
+and current commit next to the target commit, and asks you to confirm the
 preselected install, pick another by number, or type a path (re-prompting after
 a mistyped or unreadable path) — then confirms the plan before changing
 anything:
@@ -210,7 +211,7 @@ manual Git cleanup is needed.
 ## Registry-image upgrade
 
 If the deployment uses `docker-compose.dist.yml`, update the image reference to
-the desired release and preferably its immutable digest, then run:
+the desired published image tag and preferably its immutable digest, then run:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.dist.yml pull
@@ -224,7 +225,7 @@ Compose files.
 
 ## Migration history and older installations
 
-The current release adds these forward-only migrations:
+The current migration history includes these forward-only migrations:
 
 - `024_reinstate_tenant_isolation.sql` removes the broad service-role policies
   restored by migration 023 and restores the database tenant boundary.
