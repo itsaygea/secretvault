@@ -23,7 +23,7 @@ main() {
 
   VERSION="v0.2.0"
 
-  if [ -n "${SECRETVAULT_TARBALL_SHA256:-}" ]; then
+  if [ -n "${SECRETVAULT_TARBALL_SHA256+x}" ]; then
     echo -e "${RED}Error: SECRETVAULT_TARBALL_SHA256 is not supported (tarball installs were removed); use --ref <40-char-commit-sha> with git instead.${RESET}" >&2
     exit 1
   fi

@@ -142,14 +142,14 @@ jobs:
             console.log(`${s}.${c.createHmac("sha256", process.env.JWT_SECRET).update(s).digest("base64url")}`);
           ')"
 
-          docker network create secretvault-net || true
-          GW_IP="$(docker network inspect secretvault-net --format '{{(index .IPAM.Config 0).Gateway}}')"
+          docker network create sv-ci-ext-net || true
+          GW_IP="$(docker network inspect sv-ci-ext-net --format '{{(index .IPAM.Config 0).Gateway}}')"
           test -n "$GW_IP"
 
           sed "s/ci-authenticator/${AUTH_PW}/g" "${GITHUB_WORKSPACE}/ci/postgres-init.sql" > "$EXT_DIR/init.sql"
           chmod 644 "$EXT_DIR/init.sql"
 
-          docker run -d --name sv-ci-ext-pg --network secretvault-net \
+          docker run -d --name sv-ci-ext-pg --network sv-ci-ext-net \
             -p "${GW_IP}:55432:5432" \
             -e "POSTGRES_PASSWORD=${PG_PW}" -e "POSTGRES_DB=postgres" \
             -v "$EXT_DIR/init.sql:/docker-entrypoint-initdb.d/001-secretvault.sql:ro" \
@@ -160,7 +160,7 @@ jobs:
             sleep 1
           done
 
-          docker run -d --name sv-ci-ext-pgrst --network secretvault-net \
+          docker run -d --name sv-ci-ext-pgrst --network sv-ci-ext-net \
             -e "PGRST_DB_URI=postgres://authenticator:${AUTH_PW}@sv-ci-ext-pg:5432/postgres" \
             -e "PGRST_DB_SCHEMAS=secretvault" \
             -e "PGRST_DB_ANON_ROLE=anon" \
@@ -170,7 +170,7 @@ jobs:
             postgrest/postgrest:v12.2.3@sha256:729bf65c733b73f5b52777f0e4b853f22ed73aa67a22d38269d289779b0a8401
 
           sed 's/postgrest:3000/sv-ci-ext-pgrst:3000/g' "${GITHUB_WORKSPACE}/ci/postgrest-proxy.conf" > "$EXT_DIR/nginx.conf"
-          docker run -d --name sv-ci-ext-proxy --network secretvault-net \
+          docker run -d --name sv-ci-ext-proxy --network sv-ci-ext-net \
             -p "${GW_IP}:58000:8000" \
             -v "$EXT_DIR/nginx.conf:/etc/nginx/nginx.conf:ro" \
             nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
@@ -220,4 +220,4 @@ jobs:
             docker compose -f "${RUNNER_TEMP}/external-run/app/docker-compose.yml" --env-file "${RUNNER_TEMP}/external-run/app/.env" down --volumes --remove-orphans || true
           fi
           docker rm -f sv-ci-ext-proxy sv-ci-ext-pgrst sv-ci-ext-pg || true
-          docker network rm secretvault-net || true
+          docker network rm sv-ci-ext-net || true

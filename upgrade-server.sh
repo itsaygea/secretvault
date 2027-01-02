@@ -124,7 +124,6 @@ USE_BUNDLED=false
 USE_CADDY=false
 USE_DIST=false
 TRACKED_DIRTY=false
-DETACHED_HEAD=false
 
 die() {
   echo -e "${RED}Error: $*${RESET}" >&2
@@ -584,21 +583,8 @@ check_git_state() {
   git -C "$APP_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || \
     die "$APP_DIR is not a Git checkout; the safe updater will not overwrite a non-Git deployment"
   require_command git
-  if [ -z "$(git -C "$APP_DIR" branch --show-current)" ]; then
-    # Allow existing detached installs (from older --ref installs) only when HEAD is on main.
-    # --unshallow drops any shallow graft left by older `git clone --depth 1` installs.
-    local -a fetch_args=(--no-tags)
-    if [ "$(git -C "$APP_DIR" rev-parse --is-shallow-repository 2>/dev/null || echo false)" = "true" ]; then
-      fetch_args+=(--unshallow)
-    fi
-    if GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" fetch "${fetch_args[@]}" "$UPDATE_REPOSITORY_URL" main >/dev/null 2>&1 && \
-       git -C "$APP_DIR" merge-base --is-ancestor HEAD FETCH_HEAD 2>/dev/null; then
-      DETACHED_HEAD=true
-      warn "deployment checkout is detached on a commit contained in main; upgrading will attach it to branch 'main'"
-    else
-      die "deployment checkout is detached and HEAD is not on main; check it out on a release branch before upgrading"
-    fi
-  fi
+  [ -n "$(git -C "$APP_DIR" branch --show-current)" ] || \
+    die "deployment checkout is detached; no changes were made. Create branch 'main' at the current commit with: git -C \"$APP_DIR\" checkout -b main"
 
   if ! git -C "$APP_DIR" diff --cached --quiet; then
     die "tracked changes are present in $APP_DIR; commit or stash them before upgrading"
@@ -794,13 +780,8 @@ fetch_release() {
 apply_release() {
   local branch=""
   branch="$(git -C "$APP_DIR" branch --show-current)"
-  if [ "$DETACHED_HEAD" = true ] || [ -z "$branch" ]; then
-    git -C "$APP_DIR" merge-base --is-ancestor HEAD FETCH_HEAD 2>/dev/null || \
-      die "detached HEAD commit is not an ancestor of the requested release; refusing to upgrade"
-    git -C "$APP_DIR" checkout -B main "$RELEASE_REF"
-  else
-    git -C "$APP_DIR" merge --ff-only --no-edit FETCH_HEAD
-  fi
+  [ -n "$branch" ] || die "deployment checkout is detached; check it out on a release branch before upgrading"
+  git -C "$APP_DIR" merge --ff-only --no-edit FETCH_HEAD
   local applied=""
   applied="$(git -C "$APP_DIR" rev-parse HEAD)"
   [ "$applied" = "$RELEASE_REF" ] || die "checkout did not advance to the requested release"
@@ -839,12 +820,7 @@ adopt_matching_release() {
   # The working tree already contains the requested release (for example,
   # after a prior rsync deployment). Move only the branch ref and index; do not
   # rewrite any application file or remove any operator-owned untracked file.
-  if [ "$DETACHED_HEAD" = true ] || [ -z "$branch" ]; then
-    git -C "$APP_DIR" update-ref refs/heads/main "$target"
-    git -C "$APP_DIR" symbolic-ref HEAD refs/heads/main
-  else
-    git -C "$APP_DIR" update-ref "refs/heads/$branch" "$target" "$current"
-  fi
+  git -C "$APP_DIR" update-ref "refs/heads/$branch" "$target" "$current"
   git -C "$APP_DIR" read-tree "$target"
   git -C "$APP_DIR" diff --quiet "$target" -- || die "release adoption changed the tracked working tree unexpectedly"
   git -C "$APP_DIR" diff --cached --quiet || die "release adoption left staged changes unexpectedly"
@@ -962,10 +938,6 @@ main() {
     acquire_lock
     backup_all
     heal_legacy_bundled_init
-    if [ "$DETACHED_HEAD" = true ]; then
-      git -C "$APP_DIR" update-ref refs/heads/main "$RELEASE_REF"
-      git -C "$APP_DIR" symbolic-ref HEAD refs/heads/main
-    fi
     render_bundled_init_sql
     deploy_release
     ok "deployment re-applied and verified at ${RELEASE_REF:0:12}…"

@@ -107,7 +107,7 @@ main() {
     echo -e "${RESET}"
   }
 
-  if [ -n "${SECRETVAULT_TARBALL_SHA256:-}" ]; then
+  if [ -n "${SECRETVAULT_TARBALL_SHA256+x}" ]; then
     echo -e "${RED}Error: SECRETVAULT_TARBALL_SHA256 is not supported (tarball installs were removed); use --ref <40-char-commit-sha> with git instead.${RESET}" >&2
     exit 1
   fi
@@ -405,8 +405,8 @@ if [ ! -f "docker-compose.yml" ]; then
       git init -b main "$INSTALL_DIR"
       git -C "$INSTALL_DIR" remote add origin "$REPO_URL"
       git -C "$INSTALL_DIR" fetch --depth 1 origin "$RELEASE_REF"
-      # Attach to branch 'main' so subsequent upgrade-server.sh runs see a branch instead of detached HEAD.
-      git -C "$INSTALL_DIR" checkout -B main "$RELEASE_REF"
+      # Attach to branch 'main' without clobbering an existing branch so upgrade-server.sh works.
+      git -C "$INSTALL_DIR" checkout -b main "$RELEASE_REF"
     else
       echo -e "${RED}Error: release ref '${RELEASE_REF}' must be an exact 40-character commit SHA; mutable refs are refused.${RESET}" >&2
       exit 1

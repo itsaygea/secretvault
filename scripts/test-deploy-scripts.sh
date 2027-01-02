@@ -1114,6 +1114,12 @@ assert_contains "r5 install-server tarball error" "$SB/srv-tar.log" "SECRETVAULT
 SECRETVAULT_TARBALL_SHA256=deadbeef bash "$REPO_ROOT/install-client.sh" > "$SB/cli-tar.log" 2>&1; rc=$?
 assert_ne "r6 install-client refuses SECRETVAULT_TARBALL_SHA256" "$rc" 0
 assert_contains "r6 install-client tarball error" "$SB/cli-tar.log" "SECRETVAULT_TARBALL_SHA256"
+SECRETVAULT_TARBALL_SHA256= bash "$REPO_ROOT/install-server.sh" > "$SB/srv-tar-empty.log" 2>&1; rc=$?
+assert_ne "r5b install-server refuses empty SECRETVAULT_TARBALL_SHA256" "$rc" 0
+assert_contains "r5b install-server empty tarball error" "$SB/srv-tar-empty.log" "SECRETVAULT_TARBALL_SHA256"
+SECRETVAULT_TARBALL_SHA256= bash "$REPO_ROOT/install-client.sh" > "$SB/cli-tar-empty.log" 2>&1; rc=$?
+assert_ne "r6b install-client refuses empty SECRETVAULT_TARBALL_SHA256" "$rc" 0
+assert_contains "r6b install-client empty tarball error" "$SB/cli-tar-empty.log" "SECRETVAULT_TARBALL_SHA256"
 bash "$REPO_ROOT/install-server.sh" --ref=main > "$SB/srv-refeq.log" 2>&1; rc=$?
 assert_ne "r7 install-server rejects --ref=main" "$rc" 0
 assert_contains "r7 install-server --ref= error" "$SB/srv-refeq.log" "40-character commit SHA"
@@ -1161,29 +1167,17 @@ assert_eq "r9 upgrade after --ref install exits 0" "$rc" 0
 assert_eq "r9 upgraded checkout is at NEXT_SHA" "$("$REAL_GIT" -C "$SB/parent/app" rev-parse HEAD)" "$NEXT_SHA"
 assert_eq "r9 upgraded checkout is on main" "$("$REAL_GIT" -C "$SB/parent/app" branch --show-current)" "main"
 
-echo "== regression: upgrade-server handles existing detached commit on main, refuses off-main =="
+echo "== regression: upgrade-server refuses detached HEAD without changing anything =="
 "$REAL_GIT" -C "$SB/parent/app" checkout -q --detach "$PREV_SHA"
 ( PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="$SB/remote.git" \
     SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
     bash "$REPO_ROOT/upgrade-server.sh" --dir "$SB/parent/app" --backup-dir "$SB/backups2" --ref "$NEXT_SHA" --yes \
-    > "$SB/upgrade-detached-main.log" 2>&1 ); rc=$?
-assert_eq "r10 upgrade detached-on-main exits 0" "$rc" 0
-assert_eq "r10 detached-on-main upgraded to NEXT_SHA" "$("$REAL_GIT" -C "$SB/parent/app" rev-parse HEAD)" "$NEXT_SHA"
-assert_eq "r10 detached-on-main attached to main" "$("$REAL_GIT" -C "$SB/parent/app" branch --show-current)" "main"
-
-"$REAL_GIT" -C "$SB/parent/app" checkout -q --orphan off-main
-"$REAL_GIT" -C "$SB/parent/app" config user.email test@example.com
-"$REAL_GIT" -C "$SB/parent/app" config user.name test
-"$REAL_GIT" -C "$SB/parent/app" commit -q -m "off main"
-OFF_SHA="$("$REAL_GIT" -C "$SB/parent/app" rev-parse HEAD)"
-"$REAL_GIT" -C "$SB/parent/app" checkout -q --detach "$OFF_SHA"
-( PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="$SB/remote.git" \
-    SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
-    bash "$REPO_ROOT/upgrade-server.sh" --dir "$SB/parent/app" --backup-dir "$SB/backups3" --ref "$NEXT_SHA" --yes \
-    > "$SB/upgrade-detached-off.log" 2>&1 ); rc=$?
-assert_ne "r11 upgrade detached off-main exits non-zero" "$rc" 0
-assert_contains "r11 detached off-main message" "$SB/upgrade-detached-off.log" "not on main"
-assert_eq "r11 detached off-main left untouched" "$("$REAL_GIT" -C "$SB/parent/app" rev-parse HEAD)" "$OFF_SHA"
+    > "$SB/upgrade-detached.log" 2>&1 ); rc=$?
+assert_ne "r10 upgrade detached HEAD exits non-zero" "$rc" 0
+assert_contains "r10 detached message explains no changes" "$SB/upgrade-detached.log" "no changes were made"
+assert_contains "r10 detached message gives safe checkout command" "$SB/upgrade-detached.log" "checkout -b main"
+assert_eq "r10 detached HEAD left untouched" "$("$REAL_GIT" -C "$SB/parent/app" rev-parse HEAD)" "$PREV_SHA"
+assert_eq "r10 detached checkout still detached" "$("$REAL_GIT" -C "$SB/parent/app" branch --show-current)" ""
 
 echo ""
 echo "passed: $PASS_N  failed: $FAIL_N"
