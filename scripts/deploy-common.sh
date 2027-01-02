@@ -299,8 +299,17 @@ EOF
 # returns 1 only when writing failed, so callers can warn without failing
 # an otherwise successful install/upgrade.
 sv_install_server_shim() {
-  local server_dir="$1" canon="" bin_dir="" target="" tmp="" existing=""
+  local server_dir="$1" canon="" bin_dir="" target="" tmp="" existing="" home_owner=""
   [ -n "${HOME:-}" ] || { echo "Note: HOME is not set; skipping the 'secretvault update' shim." >&2; return 0; }
+  # As root against another user's existing HOME, mkdir below would create a
+  # root-owned ~/.local (0700 under a strict umask) and lock that user out.
+  if [ "$(id -u 2>/dev/null)" = "0" ] && [ -e "$HOME" ]; then
+    home_owner="$(stat -c %u -- "$HOME" 2>/dev/null || stat -f %u -- "$HOME" 2>/dev/null || true)"
+    if [ -n "$home_owner" ] && [ "$home_owner" != "0" ]; then
+      echo "Note: running as root but HOME ($HOME) is owned by another user; skipping the 'secretvault update' shim." >&2
+      return 0
+    fi
+  fi
   canon="$(cd -- "$server_dir" 2>/dev/null && pwd -P || printf '%s' "$server_dir")"
   bin_dir="$HOME/.local/bin"
   target="$bin_dir/secretvault"

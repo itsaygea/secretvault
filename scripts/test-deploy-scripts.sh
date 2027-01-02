@@ -1477,6 +1477,38 @@ assert_eq "install-client detect still unknown for foreign bin" "$rc" "2"
 # Non-blocker fix: the shim temp file comes from mktemp, never a predictable $$ name.
 assert_not_contains "shim temp is not predictable" "$REPO_ROOT/scripts/deploy-common.sh" '.secretvault-shim.$$.tmp'
 assert_contains "shim temp uses mktemp" "$REPO_ROOT/scripts/deploy-common.sh" 'mktemp "$bin_dir/.secretvault-shim.XXXXXX"'
+# Blocker: running as root against another user's HOME must skip the shim
+# without creating ~/.local (root would own it, locking the user out).
+# id/stat are stubbed because the suite runs unprivileged; the guard reads
+# exactly `id -u` and `stat %u $HOME`, so the stubs decide both answers.
+SHIM_ROOT_HOME="$SHIM_WORK/root-home"
+SHIM_ROOT_STUB="$SHIM_WORK/root-stub-bin"
+mkdir -p "$SHIM_ROOT_HOME" "$SHIM_ROOT_STUB"
+cat > "$SHIM_ROOT_STUB/id" <<'EOF'
+#!/usr/bin/env bash
+[ "${1:-}" = "-u" ] && { echo 0; exit 0; }
+echo "stub id: only -u is supported" >&2; exit 1
+EOF
+cat > "$SHIM_ROOT_STUB/stat" <<EOF
+#!/usr/bin/env bash
+for _a in "\$@"; do
+  if [ "\$_a" = "$SHIM_ROOT_HOME" ]; then echo 1000; exit 0; fi
+done
+exec "$(command -v stat)" "\$@"
+EOF
+chmod +x "$SHIM_ROOT_STUB/id" "$SHIM_ROOT_STUB/stat"
+( HOME="$SHIM_ROOT_HOME" bash -c 'export PATH="$1:/usr/bin:/bin"; . "$2"; sv_install_server_shim "$3"' _ "$SHIM_ROOT_STUB" "$REPO_ROOT/scripts/deploy-common.sh" "$SHIM_WORK/server" > "$SHIM_WORK/root-skip.log" 2>&1 ); rc=$?
+assert_eq "shim root/other-owner rc" "$rc" "0"
+assert_contains "shim root/other-owner note" "$SHIM_WORK/root-skip.log" "running as root but HOME"
+assert_contains "shim root/other-owner says skipping" "$SHIM_WORK/root-skip.log" "skipping the 'secretvault update' shim"
+assert_no_file "shim root/other-owner creates no .local" "$SHIM_ROOT_HOME/.local"
+# A normal user is unaffected even under umask 077: the guard is root-only,
+# so the shim still installs into their own HOME.
+SHIM_UMASK_HOME="$SHIM_WORK/umask-home"
+mkdir -p "$SHIM_UMASK_HOME"
+( HOME="$SHIM_UMASK_HOME" bash -c 'umask 077; export PATH=/usr/bin:/bin; . "$1"; sv_install_server_shim "$2"' _ "$REPO_ROOT/scripts/deploy-common.sh" "$SHIM_WORK/server2" > "$SHIM_WORK/umask.log" 2>&1 ); rc=$?
+assert_eq "shim normal user umask 077 rc" "$rc" "0"
+assert_file "shim normal user umask 077 installs" "$SHIM_UMASK_HOME/.local/bin/secretvault"
 
 echo ""
 echo "passed: $PASS_N  failed: $FAIL_N"
