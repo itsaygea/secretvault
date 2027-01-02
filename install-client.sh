@@ -91,6 +91,64 @@ main() {
   }
   trap cleanup EXIT
 
+  json_field() {
+    node -e 'const d = JSON.parse(require("node:fs").readFileSync(0, "utf8")); const v = d && typeof d === "object" && !Array.isArray(d) ? d[process.argv[1]] : undefined; if (typeof v === "string") process.stdout.write(v);' "$1" 2>/dev/null || true
+  }
+
+  curl_get() {
+    local url="$1" proto='=https' err_file="$TMP_DIR/curl-err.$$" resp=""
+    case "$url" in
+      https://*) ;;
+      http://*) proto='=http' ;;
+      *)
+        echo -e "${RED}Error: unsupported release API URL '${url}'.${RESET}" >&2
+        return 1
+        ;;
+    esac
+    CURL_BODY=""
+    CURL_CODE=""
+    if ! resp="$(curl --silent --show-error --location --proto "$proto" --tlsv1.2 \
+      --max-time 30 -H 'Accept: application/vnd.github+json' \
+      -H 'User-Agent: secretvault-client-installer' \
+      -w $'\n%{http_code}' "$url" 2>"$err_file")"; then
+      CURL_BODY="$(cat "$err_file" 2>/dev/null || true)"
+      rm -f "$err_file"
+      return 1
+    fi
+    rm -f "$err_file"
+    CURL_CODE="${resp##*$'\n'}"
+    CURL_BODY="${resp%$'\n'*}"
+  }
+
+  detect_installed_commit() {
+    local marker="$HOME/.local/share/secretvault-cli/current-commit"
+    if [ -f "$marker" ]; then
+      local val=""
+      val="$(tr -d '[:space:]' < "$marker" | tr '[:upper:]' '[:lower:]')"
+      if [[ "$val" =~ ^[0-9a-f]{40}$ ]]; then
+        printf '%s' "$val"
+        return 0
+      fi
+      return 2
+    fi
+    # Older installers did not write current-commit; inspect the linked runtime
+    # path (matching update.ts) before falling back to unknown.
+    local bin_path="$HOME/.local/bin/secretvault"
+    if [ -e "$bin_path" ] || [ -L "$bin_path" ]; then
+      local real=""
+      real="$(node -e 'try { process.stdout.write(require("node:fs").realpathSync(process.argv[1])); } catch {}' "$bin_path")"
+      if [[ "$real" =~ (^|/)secretvault-cli/([0-9a-fA-F]{40})/packages/mcp-server/dist/index\.js$ ]]; then
+        printf '%s' "${BASH_REMATCH[2]}" | tr '[:upper:]' '[:lower:]'
+        return 0
+      fi
+      return 2
+    fi
+    if [ -d "$HOME/.local/share/secretvault-cli" ]; then
+      return 2
+    fi
+    return 1
+  }
+
   # SV-AUD-012: resolve an immutable 40-char commit SHA from --ref,
   # SECRETVAULT_RELEASE_TAG, or the latest GitHub Release. Never falls back to main.
   REPO_URL="https://github.com/itsaygea/secretvault.git"
@@ -103,37 +161,24 @@ main() {
       exit 1
     fi
     API_URL="${SECRETVAULT_UPDATE_API_URL:-https://api.github.com/repos/itsaygea/secretvault/releases/latest}"
-    PROTO='=https'
-    case "$API_URL" in
-      https://*) ;;
-      http://*) PROTO='=http' ;;
-      *)
-        echo -e "${RED}Error: unsupported release API URL '${API_URL}'.${RESET}" >&2
-        exit 1
-        ;;
-    esac
-    REL_RESP="$(curl --silent --show-error --location --proto "$PROTO" --tlsv1.2 \
-      --max-time 30 -H 'Accept: application/vnd.github+json' \
-      -H 'User-Agent: secretvault-client-installer' -w $'\n%{http_code}' "$API_URL" 2>&1)" || {
-      echo -e "${RED}Error: failed to look up the latest GitHub Release from ${API_URL}: ${REL_RESP}${RESET}" >&2
+    curl_get "$API_URL" || {
+      echo -e "${RED}Error: failed to look up the latest GitHub Release from ${API_URL}: ${CURL_BODY}${RESET}" >&2
       exit 1
     }
-    REL_CODE="${REL_RESP##*$'\n'}"
-    REL_BODY="${REL_RESP%$'\n'*}"
-    if [ "$REL_CODE" = "403" ] || [ "$REL_CODE" = "429" ]; then
-      echo -e "${RED}Error: GitHub API rate limit exceeded (HTTP ${REL_CODE}) while looking up the latest release. Pass --ref <40-char-commit-sha> or retry later.${RESET}" >&2
+    if [ "$CURL_CODE" = "403" ] || [ "$CURL_CODE" = "429" ]; then
+      echo -e "${RED}Error: GitHub API rate limit exceeded (HTTP ${CURL_CODE}) while looking up the latest release. Pass --ref <40-char-commit-sha> or retry later.${RESET}" >&2
       exit 1
     fi
-    if [ "$REL_CODE" != "200" ]; then
-      echo -e "${RED}Error: latest GitHub Release lookup failed (HTTP ${REL_CODE}) from ${API_URL}. Pass --ref <40-char-commit-sha> or retry later.${RESET}" >&2
+    if [ "$CURL_CODE" != "200" ]; then
+      echo -e "${RED}Error: latest GitHub Release lookup failed (HTTP ${CURL_CODE}) from ${API_URL}. Pass --ref <40-char-commit-sha> or retry later.${RESET}" >&2
       exit 1
     fi
-    REL_TAG="$(printf '%s' "$REL_BODY" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+    REL_TAG="$(printf '%s' "$CURL_BODY" | json_field tag_name)"
     if [ -z "$REL_TAG" ] || [[ ! "$REL_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
       echo -e "${RED}Error: latest GitHub Release response did not contain a valid tag_name.${RESET}" >&2
       exit 1
     fi
-    LS_OUT="$(git ls-remote --tags "$REPO_URL" "refs/tags/${REL_TAG}" "refs/tags/${REL_TAG}^{}" 2>/dev/null || true)"
+    LS_OUT="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags "$REPO_URL" "refs/tags/${REL_TAG}" "refs/tags/${REL_TAG}^{}" 2>/dev/null || true)"
     RELEASE_REF="$(printf '%s\n' "$LS_OUT" | awk -v ref="refs/tags/${REL_TAG}^{}" '$2 == ref { print $1; exit }')"
     [ -n "$RELEASE_REF" ] || RELEASE_REF="$(printf '%s\n' "$LS_OUT" | awk -v ref="refs/tags/${REL_TAG}" '$2 == ref { print $1; exit }')"
     if [[ ! "$RELEASE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
@@ -148,34 +193,41 @@ main() {
     RELEASE_REF="$(printf '%s' "$RELEASE_REF" | tr '[:upper:]' '[:lower:]')"
   fi
 
-  INSTALL_MARKER="$HOME/.local/share/secretvault-cli/current-commit"
-  if [ "$EXPLICIT_REF" = false ] && [ -f "$INSTALL_MARKER" ]; then
-    INSTALLED_COMMIT="$(tr -d '[:space:]' < "$INSTALL_MARKER" | tr '[:upper:]' '[:lower:]')"
-    if [[ "$INSTALLED_COMMIT" =~ ^[0-9a-f]{40}$ ]] && [ "$INSTALLED_COMMIT" != "$RELEASE_REF" ]; then
+  if [ "$EXPLICIT_REF" = false ]; then
+    INSTALLED_COMMIT=""
+    DETECT_RC=0
+    INSTALLED_COMMIT="$(detect_installed_commit)" || DETECT_RC=$?
+    if [ "$DETECT_RC" -eq 2 ]; then
+      echo -e "${RED}Error: an existing SecretVault CLI install was found, but its commit could not be determined; no changes were made. Pass --ref <40-char-commit-sha> to target a specific commit.${RESET}" >&2
+      exit 1
+    fi
+    if [ "$DETECT_RC" -eq 0 ]; then
+      if [ "$INSTALLED_COMMIT" = "$RELEASE_REF" ]; then
+        echo -e "${GREEN}Installed SecretVault CLI (${INSTALLED_COMMIT:0:12}…) is already at the latest release (${RELEASE_REF:0:12}…). Nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit.${RESET}"
+        exit 0
+      fi
       API_URL="${SECRETVAULT_UPDATE_API_URL:-https://api.github.com/repos/itsaygea/secretvault/releases/latest}"
       COMPARE_URL="${API_URL%/releases/latest}/compare/${RELEASE_REF}...${INSTALLED_COMMIT}"
-      PROTO='=https'
-      case "$COMPARE_URL" in https://*) ;; *) PROTO='=http' ;; esac
-      CMP_RESP="$(curl --silent --show-error --location --proto "$PROTO" --tlsv1.2 \
-        --max-time 30 -H 'Accept: application/vnd.github+json' \
-        -H 'User-Agent: secretvault-client-installer' -w $'\n%{http_code}' "$COMPARE_URL" 2>&1)" || {
+      curl_get "$COMPARE_URL" || {
         echo -e "${RED}Error: could not compare installed commit '${INSTALLED_COMMIT:0:12}…' with latest release '${RELEASE_REF:0:12}…'; no changes were made. Pass --ref <40-char-commit-sha> to target a specific commit.${RESET}" >&2
         exit 1
       }
-      CMP_CODE="${CMP_RESP##*$'\n'}"
-      CMP_BODY="${CMP_RESP%$'\n'*}"
-      if [ "$CMP_CODE" = "403" ] || [ "$CMP_CODE" = "429" ]; then
-        echo -e "${RED}Error: GitHub API rate limit exceeded (HTTP ${CMP_CODE}) while checking installed version. Pass --ref <40-char-commit-sha> or retry later.${RESET}" >&2
+      if [ "$CURL_CODE" = "403" ] || [ "$CURL_CODE" = "429" ]; then
+        echo -e "${RED}Error: GitHub API rate limit exceeded (HTTP ${CURL_CODE}) while checking installed version. Pass --ref <40-char-commit-sha> or retry later.${RESET}" >&2
         exit 1
       fi
-      if [ "$CMP_CODE" != "200" ]; then
-        echo -e "${RED}Error: could not compare installed commit '${INSTALLED_COMMIT:0:12}…' with latest release '${RELEASE_REF:0:12}…' (HTTP ${CMP_CODE}); no changes were made. Pass --ref <40-char-commit-sha> to target a specific commit.${RESET}" >&2
+      if [ "$CURL_CODE" != "200" ]; then
+        echo -e "${RED}Error: could not compare installed commit '${INSTALLED_COMMIT:0:12}…' with latest release '${RELEASE_REF:0:12}…' (HTTP ${CURL_CODE}); no changes were made. Pass --ref <40-char-commit-sha> to target a specific commit.${RESET}" >&2
         exit 1
       fi
-      CMP_STATUS="$(printf '%s' "$CMP_BODY" | grep -oE '"status"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+      CMP_STATUS="$(printf '%s' "$CURL_BODY" | json_field status)"
       if [ "$CMP_STATUS" = "ahead" ]; then
         echo -e "${GREEN}Installed SecretVault CLI (${INSTALLED_COMMIT:0:12}…) is already ahead of the latest release (${RELEASE_REF:0:12}…). Nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit.${RESET}"
         exit 0
+      fi
+      if [ "$CMP_STATUS" != "behind" ] && [ "$CMP_STATUS" != "identical" ]; then
+        echo -e "${RED}Error: could not prove installed commit '${INSTALLED_COMMIT:0:12}…' is behind or identical to latest release '${RELEASE_REF:0:12}…' (status: '${CMP_STATUS:-missing}'); no changes were made. Pass --ref <40-char-commit-sha> to target a specific commit.${RESET}" >&2
+        exit 1
       fi
     fi
   fi

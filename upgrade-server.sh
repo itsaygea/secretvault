@@ -417,33 +417,87 @@ validate_commit() {
   [[ "$1" =~ $COMMIT_SHA_RE ]]
 }
 
+curl_get() {
+  local url="$1" proto='=https' err_file="" resp=""
+  case "$url" in
+    https://*) ;;
+    http://*) proto='=http' ;;
+    *) die "unsupported release API URL '${url}'" ;;
+  esac
+  err_file="$(mktemp)" || die "could not create temporary file for curl stderr"
+  CURL_BODY=""
+  CURL_CODE=""
+  if ! resp="$(curl --silent --show-error --location --proto "$proto" --tlsv1.2 \
+    --max-time 30 -H 'Accept: application/vnd.github+json' \
+    -H 'User-Agent: secretvault-server-updater' \
+    -w $'\n%{http_code}' "$url" 2>"$err_file")"; then
+    CURL_BODY="$(cat "$err_file" 2>/dev/null || true)"
+    rm -f -- "$err_file"
+    return 1
+  fi
+  rm -f -- "$err_file"
+  CURL_CODE="${resp##*$'\n'}"
+  CURL_BODY="${resp%$'\n'*}"
+}
+
+check_release_relation() {
+  local current_commit="$1" is_shallow=""
+  [ "$EXPLICIT_REF" = false ] || return 0
+  if [ "$current_commit" = "$RELEASE_REF" ]; then
+    return 0
+  fi
+  is_shallow="$(git -C "$APP_DIR" rev-parse --is-shallow-repository 2>/dev/null || echo true)"
+  if [ "$is_shallow" != "true" ] && git -C "$APP_DIR" cat-file -e "${RELEASE_REF}^{commit}" 2>/dev/null; then
+    if git -C "$APP_DIR" merge-base --is-ancestor "$RELEASE_REF" "$current_commit" 2>/dev/null; then
+      ok "deployment checkout (${current_commit:0:12}…) is already ahead of the latest release (${RELEASE_REF:0:12}…); nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit."
+      exit 0
+    fi
+    if git -C "$APP_DIR" merge-base --is-ancestor "$current_commit" "$RELEASE_REF" 2>/dev/null; then
+      return 0
+    fi
+    die "deployment checkout (${current_commit:0:12}…) has diverged from the latest release (${RELEASE_REF:0:12}…); nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit."
+  fi
+  # Shallow clone (e.g. install-server.sh --depth 1) or release commit not yet
+  # local: ask the compare API without mutating or unshallowing the checkout.
+  local compare_url="${UPDATE_API_URL%/releases/latest}/compare/${RELEASE_REF}...${current_commit}" status=""
+  curl_get "$compare_url" \
+    || die "could not compare installed commit '${current_commit:0:12}…' with latest release '${RELEASE_REF:0:12}…'; nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit."
+  if [ "$CURL_CODE" = "403" ] || [ "$CURL_CODE" = "429" ]; then
+    die "GitHub API rate limit exceeded (HTTP ${CURL_CODE}) while checking installed version; nothing was changed. Pass --ref <40-char-commit-sha> or retry later"
+  fi
+  [ "$CURL_CODE" = "200" ] \
+    || die "could not compare installed commit '${current_commit:0:12}…' with latest release '${RELEASE_REF:0:12}…' (HTTP ${CURL_CODE}); nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit."
+  status="$(printf '%s' "$CURL_BODY" \
+    | grep -oE '"status"[[:space:]]*:[[:space:]]*"[^"]+"' \
+    | head -n 1 \
+    | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+  if [ "$status" = "ahead" ]; then
+    ok "deployment checkout (${current_commit:0:12}…) is already ahead of the latest release (${RELEASE_REF:0:12}…); nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit."
+    exit 0
+  fi
+  if [ "$status" != "behind" ] && [ "$status" != "identical" ]; then
+    die "could not prove installed commit '${current_commit:0:12}…' is behind or identical to latest release '${RELEASE_REF:0:12}…' (status: '${status:-missing}'); nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit."
+  fi
+}
+
 resolve_release_ref() {
   if [ -z "$RELEASE_REF" ]; then
     require_command curl
     require_command git
-    local proto='=https' resp="" code="" body="" tag="" ls_out=""
-    case "$UPDATE_API_URL" in
-      https://*) ;;
-      http://*) proto='=http' ;;
-      *) die "unsupported release API URL '${UPDATE_API_URL}'" ;;
-    esac
-    resp="$(curl --silent --show-error --location --proto "$proto" --tlsv1.2 \
-      --max-time 30 -H 'Accept: application/vnd.github+json' \
-      -H 'User-Agent: secretvault-server-updater' -w $'\n%{http_code}' "$UPDATE_API_URL" 2>&1)" \
-      || die "failed to look up the latest GitHub Release from ${UPDATE_API_URL}: ${resp}"
-    code="${resp##*$'\n'}"
-    body="${resp%$'\n'*}"
-    if [ "$code" = "403" ] || [ "$code" = "429" ]; then
-      die "GitHub API rate limit exceeded (HTTP ${code}) while looking up the latest release; pass --ref <40-char-commit-sha> or retry later"
+    local tag="" ls_out=""
+    curl_get "$UPDATE_API_URL" \
+      || die "failed to look up the latest GitHub Release from ${UPDATE_API_URL}: ${CURL_BODY}"
+    if [ "$CURL_CODE" = "403" ] || [ "$CURL_CODE" = "429" ]; then
+      die "GitHub API rate limit exceeded (HTTP ${CURL_CODE}) while looking up the latest release; pass --ref <40-char-commit-sha> or retry later"
     fi
-    [ "$code" = "200" ] || die "latest GitHub Release lookup failed (HTTP ${code}) from ${UPDATE_API_URL}; pass --ref <40-char-commit-sha> or retry later"
-    tag="$(printf '%s' "$body" \
+    [ "$CURL_CODE" = "200" ] || die "latest GitHub Release lookup failed (HTTP ${CURL_CODE}) from ${UPDATE_API_URL}; pass --ref <40-char-commit-sha> or retry later"
+    tag="$(printf '%s' "$CURL_BODY" \
       | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' \
       | head -n 1 \
       | sed -E 's/.*"([^"]+)"$/\1/' || true)"
     [ -n "$tag" ] && [[ "$tag" =~ ^[A-Za-z0-9._-]+$ ]] \
       || die "latest GitHub Release response did not contain a valid tag_name"
-    ls_out="$(git ls-remote --tags "$UPDATE_REPOSITORY_URL" "refs/tags/${tag}" "refs/tags/${tag}^{}" 2>/dev/null || true)"
+    ls_out="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags "$UPDATE_REPOSITORY_URL" "refs/tags/${tag}" "refs/tags/${tag}^{}" 2>/dev/null || true)"
     RELEASE_REF="$(printf '%s\n' "$ls_out" | awk -v ref="refs/tags/${tag}^{}" '$2 == ref { print $1; exit }')"
     [ -n "$RELEASE_REF" ] || RELEASE_REF="$(printf '%s\n' "$ls_out" | awk -v ref="refs/tags/${tag}" '$2 == ref { print $1; exit }')"
     validate_commit "$RELEASE_REF" \
@@ -966,12 +1020,7 @@ main() {
     exit 0
   fi
 
-  if [ "$EXPLICIT_REF" = false ] && \
-     git -C "$APP_DIR" cat-file -e "${RELEASE_REF}^{commit}" 2>/dev/null && \
-     git -C "$APP_DIR" merge-base --is-ancestor "$RELEASE_REF" "$current_commit" 2>/dev/null; then
-    ok "deployment checkout (${current_commit:0:12}…) is already ahead of the latest release (${RELEASE_REF:0:12}…); nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit."
-    exit 0
-  fi
+  check_release_relation "$current_commit"
 
   verify_compose_config || die "current Compose configuration is invalid; no update was attempted"
   confirm_plan
@@ -988,10 +1037,14 @@ main() {
   # (sole-difference validated) so the fast-forward below can apply.
   heal_legacy_bundled_init
   fetch_release
-  if [ "$EXPLICIT_REF" = false ] && \
-     git -C "$APP_DIR" merge-base --is-ancestor "$RELEASE_REF" "$current_commit" 2>/dev/null; then
-    ok "deployment checkout (${current_commit:0:12}…) is already ahead of the latest release (${RELEASE_REF:0:12}…); nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit."
-    exit 0
+  if [ "$EXPLICIT_REF" = false ]; then
+    if git -C "$APP_DIR" merge-base --is-ancestor "$RELEASE_REF" "$current_commit" 2>/dev/null; then
+      ok "deployment checkout (${current_commit:0:12}…) is already ahead of the latest release (${RELEASE_REF:0:12}…); nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit."
+      exit 0
+    fi
+    if ! git -C "$APP_DIR" merge-base --is-ancestor "$current_commit" "$RELEASE_REF" 2>/dev/null; then
+      die "deployment checkout (${current_commit:0:12}…) has diverged from the latest release (${RELEASE_REF:0:12}…); nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit."
+    fi
   fi
   if [ "$TRACKED_DIRTY" = true ]; then
     adopt_matching_release "$RELEASE_REF"

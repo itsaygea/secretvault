@@ -125,8 +125,6 @@ jobs:
               def do_GET(self):
                   if self.path.endswith("/releases/latest"):
                       body = json.dumps({"tag_name": "sv-smoke-prev"}).encode()
-                  elif "/compare/" in self.path:
-                      body = json.dumps({"status": "ahead"}).encode()
                   else:
                       self.send_response(404); self.end_headers(); return
                   self.send_response(200)

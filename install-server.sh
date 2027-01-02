@@ -401,13 +401,16 @@ resolve_latest_release() {
       return 1
       ;;
   esac
-  local resp="" code="" body="" tag="" ls_out="" sha=""
-  resp="$(curl --silent --show-error --location --proto "$proto" --tlsv1.2 \
+  local resp="" code="" body="" tag="" ls_out="" sha="" err_file=""
+  err_file="$(mktemp)" || return 1
+  if ! resp="$(curl --silent --show-error --location --proto "$proto" --tlsv1.2 \
     --max-time 30 -H 'Accept: application/vnd.github+json' \
-    -H 'User-Agent: secretvault-server-installer' -w $'\n%{http_code}' "$api_url" 2>&1)" || {
-    echo -e "${RED}Error: failed to look up the latest GitHub Release from ${api_url}: ${resp}${RESET}" >&2
+    -H 'User-Agent: secretvault-server-installer' -w $'\n%{http_code}' "$api_url" 2>"$err_file")"; then
+    echo -e "${RED}Error: failed to look up the latest GitHub Release from ${api_url}: $(cat "$err_file" 2>/dev/null || true)${RESET}" >&2
+    rm -f -- "$err_file"
     return 1
-  }
+  fi
+  rm -f -- "$err_file"
   code="${resp##*$'\n'}"
   body="${resp%$'\n'*}"
   if [ "$code" = "403" ] || [ "$code" = "429" ]; then
@@ -423,7 +426,7 @@ resolve_latest_release() {
     echo -e "${RED}Error: latest GitHub Release response did not contain a valid tag_name.${RESET}" >&2
     return 1
   fi
-  ls_out="$(git ls-remote --tags "$repo_url" "refs/tags/${tag}" "refs/tags/${tag}^{}" 2>/dev/null || true)"
+  ls_out="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags "$repo_url" "refs/tags/${tag}" "refs/tags/${tag}^{}" 2>/dev/null || true)"
   sha="$(printf '%s\n' "$ls_out" | awk -v ref="refs/tags/${tag}^{}" '$2 == ref { print $1; exit }')"
   [ -n "$sha" ] || sha="$(printf '%s\n' "$ls_out" | awk -v ref="refs/tags/${tag}" '$2 == ref { print $1; exit }')"
   if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then

@@ -77,6 +77,9 @@ case "$_url" in
     if [ -n "${CURL_STUB_COMPARE_CODE:-}" ] && [ "$CURL_STUB_COMPARE_CODE" != "200" ]; then
       _emit_resp '{"message":"stub compare error"}' "$CURL_STUB_COMPARE_CODE"; exit 0
     fi
+    if [ -n "${CURL_STUB_COMPARE_RAW:-}" ]; then
+      _emit_resp "$CURL_STUB_COMPARE_RAW" 200; exit 0
+    fi
     _emit_resp "{\"status\":\"${CURL_STUB_COMPARE_STATUS:-behind}\"}" 200 ;;
   */releases/latest*|*api.github.com*|*/api/main*)
     if [ "${CURL_STUB_API_MODE:-ok}" = "fail" ]; then exit 22; fi
@@ -1286,6 +1289,66 @@ printf '%s\n' "$AHEAD_SHA" > "$SB/cli-home/.local/share/secretvault-cli/current-
 assert_eq "rel1 install-client ahead exits 0" "$rc" 0
 assert_contains "rel1 install-client ahead says ahead" "$SB/cli-ahead.log" "already ahead of the latest release"
 assert_eq "rel1 install-client ahead marker unchanged" "$(cat "$SB/cli-home/.local/share/secretvault-cli/current-commit")" "$AHEAD_SHA"
+
+# 5b. install-client.sh detects persistent-runtime symlink without current-commit marker (blocker 1)
+mkdir -p "$SB/cli-nomarker/.local/share/secretvault-cli/$AHEAD_SHA/packages/mcp-server/dist" "$SB/cli-nomarker/.local/bin"
+touch "$SB/cli-nomarker/.local/share/secretvault-cli/$AHEAD_SHA/packages/mcp-server/dist/index.js"
+ln -s "$SB/cli-nomarker/.local/share/secretvault-cli/$AHEAD_SHA/packages/mcp-server/dist/index.js" "$SB/cli-nomarker/.local/bin/secretvault"
+( cd "$SB" && HOME="$SB/cli-nomarker" PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="$SB/remote.git" \
+    CURL_STUB_API_TAG="v0.2.0" CURL_STUB_COMPARE_STATUS="ahead" \
+    bash "$REPO_ROOT/install-client.sh" > "$SB/cli-nomarker.log" 2>&1 ); rc=$?
+assert_eq "rel1 install-client no-marker ahead exits 0" "$rc" 0
+assert_contains "rel1 install-client no-marker says ahead" "$SB/cli-nomarker.log" "already ahead of the latest release"
+
+# 5c. install-client.sh refuses diverged compare status (blocker 2)
+( cd "$SB" && HOME="$SB/cli-home" PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="$SB/remote.git" \
+    CURL_STUB_API_TAG="v0.2.0" CURL_STUB_COMPARE_STATUS="diverged" \
+    bash "$REPO_ROOT/install-client.sh" > "$SB/cli-diverged.log" 2>&1 ); rc=$?
+assert_ne "rel1 install-client diverged exits non-zero" "$rc" 0
+assert_contains "rel1 install-client diverged names --ref" "$SB/cli-diverged.log" "--ref"
+assert_contains "rel1 install-client diverged says diverged" "$SB/cli-diverged.log" "diverged"
+
+# 5d. install-client.sh refuses HTTP 200 JSON missing top-level status (blocker 3)
+( cd "$SB" && HOME="$SB/cli-home" PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="$SB/remote.git" \
+    CURL_STUB_API_TAG="v0.2.0" CURL_STUB_COMPARE_RAW='{}' \
+    bash "$REPO_ROOT/install-client.sh" > "$SB/cli-missing-status.log" 2>&1 ); rc=$?
+assert_ne "rel1 install-client missing status exits non-zero" "$rc" 0
+assert_contains "rel1 install-client missing status names --ref" "$SB/cli-missing-status.log" "--ref"
+
+# 5e. upgrade-server.sh on a real --depth 1 shallow clone ahead of release (blocker 4)
+"$REAL_GIT" clone -q --depth 1 "file://$SB/remote.git" "$SB/shallow-app"
+cp "$APP/.env" "$SB/shallow-app/.env"
+"$REAL_GIT" -C "$SB/shallow-app" config --list >/dev/null
+SHALLOW_BKP="$SB/shallow-backups"
+mkdir -p "$SHALLOW_BKP"
+SHALLOW_ENV_BEFORE="$(cat "$SB/shallow-app/.env")"
+( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="$SB/remote.git" \
+    CURL_STUB_API_TAG="v0.2.0" CURL_STUB_COMPARE_STATUS="ahead" CURL_STUB_LOG="$SB/shallow-curl.log" \
+    SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+    bash "$REPO_ROOT/upgrade-server.sh" --dir "$SB/shallow-app" --backup-dir "$SHALLOW_BKP" --dry-run \
+    > "$SB/shallow-dry.log" 2>&1 ); rc=$?
+assert_eq "rel1 shallow dry-run ahead exits 0" "$rc" 0
+assert_contains "rel1 shallow dry-run ahead says ahead" "$SB/shallow-dry.log" "already ahead of the latest release"
+assert_not_contains "rel1 shallow dry-run ahead shows no update plan" "$SB/shallow-dry.log" "update plan"
+( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="$SB/remote.git" \
+    CURL_STUB_API_TAG="v0.2.0" CURL_STUB_COMPARE_STATUS="ahead" CURL_STUB_LOG="$SB/shallow-curl.log" \
+    SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+    bash "$REPO_ROOT/upgrade-server.sh" --dir "$SB/shallow-app" --backup-dir "$SHALLOW_BKP" --yes \
+    > "$SB/shallow-yes.log" 2>&1 ); rc=$?
+assert_eq "rel1 shallow yes ahead exits 0" "$rc" 0
+assert_contains "rel1 shallow yes ahead says ahead" "$SB/shallow-yes.log" "already ahead of the latest release"
+assert_eq "rel1 shallow remains shallow" "$("$REAL_GIT" -C "$SB/shallow-app" rev-parse --is-shallow-repository)" "true"
+assert_eq "rel1 shallow creates no lock" "$(test -e "$SB/shallow-app/.server-upgrade.lock" && echo yes || echo no)" "no"
+assert_eq "rel1 shallow creates no backup" "$(ls -A "$SHALLOW_BKP")" ""
+assert_eq "rel1 shallow env unchanged" "$(cat "$SB/shallow-app/.env")" "$SHALLOW_ENV_BEFORE"
+( cd "$SB" && PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="$SB/remote.git" \
+    CURL_STUB_API_TAG="v0.2.0" CURL_STUB_COMPARE_STATUS="diverged" \
+    SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+    bash "$REPO_ROOT/upgrade-server.sh" --dir "$SB/shallow-app" --backup-dir "$SHALLOW_BKP" --yes \
+    > "$SB/shallow-div.log" 2>&1 ); rc=$?
+assert_ne "rel1 shallow diverged exits non-zero" "$rc" 0
+assert_contains "rel1 shallow diverged names --ref" "$SB/shallow-div.log" "--ref"
+assert_eq "rel1 shallow diverged remains shallow" "$("$REAL_GIT" -C "$SB/shallow-app" rev-parse --is-shallow-repository)" "true"
 
 # 6. install-server.sh resolves annotated tag to commit SHA (not tag object SHA)
 "$REAL_GIT" -C "$APP" checkout -q --force "$HEAD_SHA"

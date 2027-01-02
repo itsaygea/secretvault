@@ -122,18 +122,20 @@ export async function resolveUpdateCommit(fetchImpl: typeof fetch = fetch): Prom
   return obj.sha.toLowerCase();
 }
 
-async function isCommitAheadOfRelease(
+async function compareWithRelease(
   releaseCommit: string,
   installedCommit: string,
   fetchImpl: typeof fetch,
-): Promise<boolean> {
+): Promise<string> {
   const payload = JSON.parse(
     await fetchText(`${UPDATE_API_BASE_URL}/compare/${releaseCommit}...${installedCommit}`, fetchImpl),
   ) as CompareResponse;
-  if (typeof payload.status !== "string") {
-    throw new Error("could not verify whether the installed commit is ahead of the latest release");
+  if (typeof payload.status !== "string" || !payload.status) {
+    throw new Error(
+      "could not verify how the installed commit compares to the latest release; set SECRETVAULT_UPDATE_REF=<40-char-sha> to target a specific commit",
+    );
   }
-  return payload.status === "ahead";
+  return payload.status;
 }
 
 export function buildUpdateEnvironment(
@@ -216,11 +218,28 @@ export async function handleUpdateCli(dependencies: UpdateCliDependencies = {}):
       return;
     }
 
-    if (!explicitRef && installedCommit !== null && await isCommitAheadOfRelease(commit, installedCommit, fetchImpl)) {
-      console.log(
-        `\n\x1b[1;32mSecretVault CLI (${installedCommit.slice(0, 12)}…) is already ahead of the latest release (${commit.slice(0, 12)}…). Nothing was changed. Set SECRETVAULT_UPDATE_REF=<40-char-sha> to target a specific commit.\x1b[0m\n`,
-      );
-      return;
+    if (!explicitRef) {
+      if (installedCommit === null) {
+        console.error(
+          "\n\x1b[1;31mUpdate refused: could not determine the currently installed commit; nothing was changed. Set SECRETVAULT_UPDATE_REF=<40-char-sha> to target a specific commit.\x1b[0m\n",
+        );
+        process.exitCode = 1;
+        return;
+      }
+      const status = await compareWithRelease(commit, installedCommit, fetchImpl);
+      if (status === "ahead") {
+        console.log(
+          `\n\x1b[1;32mSecretVault CLI (${installedCommit.slice(0, 12)}…) is already ahead of the latest release (${commit.slice(0, 12)}…). Nothing was changed. Set SECRETVAULT_UPDATE_REF=<40-char-sha> to target a specific commit.\x1b[0m\n`,
+        );
+        return;
+      }
+      if (status !== "behind" && status !== "identical") {
+        console.error(
+          `\n\x1b[1;31mUpdate refused: installed commit (${installedCommit.slice(0, 12)}…) is '${status}' relative to the latest release (${commit.slice(0, 12)}…); nothing was changed. Set SECRETVAULT_UPDATE_REF=<40-char-sha> to target a specific commit.\x1b[0m\n`,
+        );
+        process.exitCode = 1;
+        return;
+      }
     }
 
     temporaryDirectory = await mkdtemp(join(tmpdir(), "secretvault-update-"));

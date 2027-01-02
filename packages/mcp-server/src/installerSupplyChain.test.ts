@@ -57,7 +57,8 @@ describe("install-client.sh PATH registration", () => {
     expect(client).toMatch(/NPM_GLOBAL_PREFIX=.*npm prefix -g/);
     expect(client).toContain('NPM_BIN_DIR="$NPM_GLOBAL_PREFIX/bin"');
     expect(client).not.toContain("NODE_BIN_DIR=");
-    expect(client).not.toContain("realpath");
+    // Allow node's fs.realpathSync, forbid the non-portable GNU realpath CLI.
+    expect(client).not.toMatch(/\brealpath\s+/);
     expect(client).toMatch(/RUNTIME_DIR="\$HOME\/\.local\/share\/secretvault-cli\//);
     expect(client).toContain('cp -a "$TMP_DIR/." "$RUNTIME_DIR/"');
     expect(client).toContain('cd "$RUNTIME_DIR"');
