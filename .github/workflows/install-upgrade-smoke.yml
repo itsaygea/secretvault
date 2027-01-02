@@ -117,7 +117,7 @@ jobs:
           curl -fsS http://127.0.0.1:3004/health/ready | grep -q '"status":"ok"'
           # Verify default latest-release lookup (stubbed locally via HTTP + annotated tag)
           # refuses to downgrade an install already ahead of the release.
-          git tag -fa -m "smoke release" sv-smoke-prev "$PREV_SHA"
+          git -c user.name=ci -c user.email=ci@example.invalid tag -fa -m "smoke release" sv-smoke-prev "$PREV_SHA"
           python3 - <<'PY' "$APP" "$BKP" "$PREV_SHA" "$CUR_SHA" "${GITHUB_WORKSPACE}"
           import http.server, json, os, subprocess, sys, threading
           app, bkp, prev_sha, cur_sha, ws = sys.argv[1:6]
