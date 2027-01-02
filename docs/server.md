@@ -12,6 +12,7 @@ SecretVault can be deployed using the automated 1-line server installer or via D
 ```bash
 curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-server.sh | bash
 ```
+The URL fetches the script from `main`; by default it installs the latest GitHub Release (resolved to its immutable 40-char commit SHA) unless `--ref <40-char-commit-sha>` or `SECRETVAULT_RELEASE_TAG` is set.
 The installer prompts for your PostgreSQL connection string, auto-generates a 32-byte (64 hex) master encryption key, and starts the Docker Compose stack on port 3004.
 
 ### Server upgrades

@@ -5,14 +5,29 @@ import { spawn } from "node:child_process";
 import { refreshMcpLauncherPin } from "./setup.js";
 
 const UPDATE_REPOSITORY = "itsaygea/secretvault";
-const UPDATE_API_URL = `https://api.github.com/repos/${UPDATE_REPOSITORY}/commits/main`;
+const UPDATE_API_BASE_URL = `https://api.github.com/repos/${UPDATE_REPOSITORY}`;
+const UPDATE_API_URL = `${UPDATE_API_BASE_URL}/releases/latest`;
 const UPDATE_SCRIPT_BASE_URL = `https://raw.githubusercontent.com/${UPDATE_REPOSITORY}`;
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+const TAG_NAME_RE = /^[A-Za-z0-9._-]+$/;
 const INSTALL_MARKER_PATH = [".local", "share", "secretvault-cli", "current-commit"] as const;
 const PERSISTENT_RUNTIME_RE = /(?:^|\/)secretvault-cli\/([0-9a-f]{40})\/packages\/mcp-server\/dist\/index\.js$/i;
 
-interface CommitResponse {
+interface ReleaseResponse {
+  tag_name?: unknown;
+}
+
+interface GitObjectRef {
+  type?: unknown;
   sha?: unknown;
+}
+
+interface GitRefResponse {
+  object?: GitObjectRef;
+}
+
+interface CompareResponse {
+  status?: unknown;
 }
 
 export function isImmutableCommitRef(value: string): boolean {
@@ -66,6 +81,9 @@ async function fetchText(url: string, fetchImpl: typeof fetch = fetch): Promise<
     },
     signal: AbortSignal.timeout(30_000),
   });
+  if (response.status === 403 || response.status === 429) {
+    throw new Error(`GitHub API rate limit exceeded (HTTP ${response.status}); set SECRETVAULT_UPDATE_REF=<40-char-sha> or retry later`);
+  }
   if (!response.ok) throw new Error(`remote update source returned HTTP ${response.status}`);
   return response.text();
 }
@@ -79,11 +97,43 @@ export async function resolveUpdateCommit(fetchImpl: typeof fetch = fetch): Prom
     return configuredRef.toLowerCase();
   }
 
-  const payload = JSON.parse(await fetchText(UPDATE_API_URL, fetchImpl)) as CommitResponse;
-  if (typeof payload.sha !== "string" || !isImmutableCommitRef(payload.sha)) {
-    throw new Error("update source did not return an immutable commit SHA");
+  const release = JSON.parse(await fetchText(UPDATE_API_URL, fetchImpl)) as ReleaseResponse;
+  if (typeof release.tag_name !== "string" || !TAG_NAME_RE.test(release.tag_name)) {
+    throw new Error("latest GitHub Release response did not contain a valid tag_name");
   }
-  return payload.sha.toLowerCase();
+
+  const refPayload = JSON.parse(
+    await fetchText(`${UPDATE_API_BASE_URL}/git/ref/tags/${encodeURIComponent(release.tag_name)}`, fetchImpl),
+  ) as GitRefResponse;
+  let obj = refPayload.object;
+  for (let hops = 0; hops < 5 && obj?.type === "tag"; hops += 1) {
+    if (typeof obj.sha !== "string" || !isImmutableCommitRef(obj.sha)) {
+      throw new Error(`annotated release tag '${release.tag_name}' did not contain a valid object SHA`);
+    }
+    const tagPayload = JSON.parse(
+      await fetchText(`${UPDATE_API_BASE_URL}/git/tags/${obj.sha}`, fetchImpl),
+    ) as GitRefResponse;
+    obj = tagPayload.object;
+  }
+
+  if (obj?.type !== "commit" || typeof obj.sha !== "string" || !isImmutableCommitRef(obj.sha)) {
+    throw new Error(`could not resolve release tag '${release.tag_name}' to a 40-character commit SHA`);
+  }
+  return obj.sha.toLowerCase();
+}
+
+async function isCommitAheadOfRelease(
+  releaseCommit: string,
+  installedCommit: string,
+  fetchImpl: typeof fetch,
+): Promise<boolean> {
+  const payload = JSON.parse(
+    await fetchText(`${UPDATE_API_BASE_URL}/compare/${releaseCommit}...${installedCommit}`, fetchImpl),
+  ) as CompareResponse;
+  if (typeof payload.status !== "string") {
+    throw new Error("could not verify whether the installed commit is ahead of the latest release");
+  }
+  return payload.status === "ahead";
 }
 
 export function buildUpdateEnvironment(
@@ -151,6 +201,7 @@ export async function handleUpdateCli(dependencies: UpdateCliDependencies = {}):
   let temporaryDirectory: string | null = null;
   try {
     const fetchImpl = dependencies.fetchImpl ?? fetch;
+    const explicitRef = Boolean(process.env.SECRETVAULT_UPDATE_REF?.trim());
     const commit = await resolveUpdateCommit(fetchImpl);
     const installedCommit = await readInstalledCommit(dependencies.home);
     if (shouldSkipUpdate(commit, installedCommit)) {
@@ -162,6 +213,13 @@ export async function handleUpdateCli(dependencies: UpdateCliDependencies = {}):
         console.log("\n\x1b[36mRefreshed the MCP launcher (current pin, header-file form).\x1b[0m");
       }
       console.log(`\n\x1b[1;32mSecretVault CLI is already up to date (${commit.slice(0, 12)}…). No build required.\x1b[0m\n`);
+      return;
+    }
+
+    if (!explicitRef && installedCommit !== null && await isCommitAheadOfRelease(commit, installedCommit, fetchImpl)) {
+      console.log(
+        `\n\x1b[1;32mSecretVault CLI (${installedCommit.slice(0, 12)}…) is already ahead of the latest release (${commit.slice(0, 12)}…). Nothing was changed. Set SECRETVAULT_UPDATE_REF=<40-char-sha> to target a specific commit.\x1b[0m\n`,
+      );
       return;
     }
 

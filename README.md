@@ -57,6 +57,8 @@ Interactive installer that configures database connections, generates encryption
 curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-server.sh | bash
 ```
 
+The bootstrap URL stays on `main` to fetch the script itself; the installer installs the latest GitHub Release (resolved to its immutable 40-char commit SHA) unless `--ref <40-char-commit-sha>` or `SECRETVAULT_RELEASE_TAG` is passed.
+
 #### Option 1B: Manual Docker Compose Deployment
 
 ```bash
@@ -121,7 +123,7 @@ the install and ask which one to upgrade:
 curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/upgrade-server.sh | bash
 ```
 
-See [docs/upgrade.md](docs/upgrade.md) for pinned and unattended commands.
+It upgrades to the latest GitHub Release (resolved to its immutable 40-char commit SHA) and leaves installs already ahead of that release unchanged unless `--ref` is given. See [docs/upgrade.md](docs/upgrade.md) for pinned and unattended commands.
 
 ---
 

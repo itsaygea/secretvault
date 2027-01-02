@@ -67,7 +67,7 @@ SECRETVAULT_DIGEST=sha256:<digest-from-the-published-image>
 ### Automated server updater
 
 For a normal source-checkout deployment, use the checked-in updater. It resolves
-`main` to an immutable 40-character commit, refuses tracked local edits, backs
+the latest GitHub Release tag to an immutable 40-character commit, refuses tracked local edits, backs
 up `.env`, the project tree, PostgreSQL schema data, and database globals, then
 rebuilds the currently active Compose topology and verifies readiness. For
 bundled deployments it runs the one-shot `migrate` service explicitly before
@@ -131,8 +131,10 @@ curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/upgrade-s
   | bash -s -- --dir /opt/secretvault --yes
 ```
 
-Either way the updater resolves the newest `main` commit first and fetches
-its shared helpers from that exact commit, backs everything up, preserves
+Either way the updater resolves the latest GitHub Release tag to its immutable
+commit first (never falling back to `main` if lookup fails or is rate-limited;
+installs already ahead of that release are left unchanged unless `--ref` is
+given), fetches its shared helpers from that exact commit, backs everything up, preserves
 the stamped authenticator password (into `.env` when missing), restores the
 tracked template, renders the untracked init SQL, fast-forwards, and runs
 bundled migrations explicitly. If the helper fetch fails or is incomplete,

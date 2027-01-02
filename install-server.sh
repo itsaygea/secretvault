@@ -5,10 +5,11 @@
 # Supports 1-line execution:
 # curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-server.sh | bash
 #
-# Supply-chain hardening (SV-AUD-012): for an immutable install, pass
-#   --ref <40-char commit SHA>
-# or export SECRETVAULT_RELEASE_TAG=<40-char commit SHA>. Requires git.
-# Without either value it falls back to `main` and prints a warning.
+# Supply-chain hardening (SV-AUD-012): without --ref or SECRETVAULT_RELEASE_TAG,
+# this resolves the latest GitHub Release tag to its 40-char commit SHA and
+# refuses to fall back to `main` if lookup fails or is rate-limited.
+# For an explicit commit, pass --ref <40-char commit SHA> or export
+# SECRETVAULT_RELEASE_TAG=<40-char commit SHA>. Requires git.
 #
 # Offers a 1-click bundled backend (local postgres:16-alpine + PostgREST, zero
 # external infrastructure) alongside the existing external-PostgreSQL and
@@ -386,31 +387,78 @@ echo -e "${GREEN}✓ All prerequisites met (Docker, Docker Compose, OpenSSL, cur
 # 2. Repo Directory & Files Setup
 # ------------------------------------------------------------------------------
 REPO_URL="https://github.com/itsaygea/secretvault.git"
-# SV-AUD-012: prefer an immutable 40-char commit SHA (--ref or
-# SECRETVAULT_RELEASE_TAG) over mutable `main`.
-RELEASE_REF="${CLI_REF:-${SECRETVAULT_RELEASE_TAG:-main}}"
+# Resolve the latest GitHub Release tag to its exact 40-character commit SHA.
+# Uses git ls-remote (with ^{} peeling) so annotated tags resolve to commits.
+resolve_latest_release() {
+  local api_url="${SECRETVAULT_UPDATE_API_URL:-https://api.github.com/repos/itsaygea/secretvault/releases/latest}"
+  local repo_url="$1"
+  local proto='=https'
+  case "$api_url" in
+    https://*) ;;
+    http://*) proto='=http' ;;
+    *)
+      echo -e "${RED}Error: unsupported release API URL '${api_url}'.${RESET}" >&2
+      return 1
+      ;;
+  esac
+  local resp="" code="" body="" tag="" ls_out="" sha=""
+  resp="$(curl --silent --show-error --location --proto "$proto" --tlsv1.2 \
+    --max-time 30 -H 'Accept: application/vnd.github+json' \
+    -H 'User-Agent: secretvault-server-installer' -w $'\n%{http_code}' "$api_url" 2>&1)" || {
+    echo -e "${RED}Error: failed to look up the latest GitHub Release from ${api_url}: ${resp}${RESET}" >&2
+    return 1
+  }
+  code="${resp##*$'\n'}"
+  body="${resp%$'\n'*}"
+  if [ "$code" = "403" ] || [ "$code" = "429" ]; then
+    echo -e "${RED}Error: GitHub API rate limit exceeded (HTTP ${code}) while looking up the latest release. Pass --ref <40-char-commit-sha> or retry later.${RESET}" >&2
+    return 1
+  fi
+  if [ "$code" != "200" ]; then
+    echo -e "${RED}Error: latest GitHub Release lookup failed (HTTP ${code}) from ${api_url}. Pass --ref <40-char-commit-sha> or retry later.${RESET}" >&2
+    return 1
+  fi
+  tag="$(printf '%s' "$body" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+  if [ -z "$tag" ] || [[ ! "$tag" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo -e "${RED}Error: latest GitHub Release response did not contain a valid tag_name.${RESET}" >&2
+    return 1
+  fi
+  ls_out="$(git ls-remote --tags "$repo_url" "refs/tags/${tag}" "refs/tags/${tag}^{}" 2>/dev/null || true)"
+  sha="$(printf '%s\n' "$ls_out" | awk -v ref="refs/tags/${tag}^{}" '$2 == ref { print $1; exit }')"
+  [ -n "$sha" ] || sha="$(printf '%s\n' "$ls_out" | awk -v ref="refs/tags/${tag}" '$2 == ref { print $1; exit }')"
+  if [[ ! "$sha" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    echo -e "${RED}Error: could not resolve release tag '${tag}' to a 40-character commit SHA.${RESET}" >&2
+    return 1
+  fi
+  printf '%s' "$sha" | tr '[:upper:]' '[:lower:]'
+}
+
+# SV-AUD-012: resolve an immutable 40-char commit SHA from --ref,
+# SECRETVAULT_RELEASE_TAG, or the latest GitHub Release. Never falls back to main.
+RELEASE_REF="${CLI_REF:-${SECRETVAULT_RELEASE_TAG:-}}"
+if [ -n "$RELEASE_REF" ]; then
+  if [[ ! "$RELEASE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+    echo -e "${RED}Error: release ref '${RELEASE_REF}' must be an exact 40-character commit SHA; mutable refs are refused.${RESET}" >&2
+    exit 1
+  fi
+  RELEASE_REF="$(printf '%s' "$RELEASE_REF" | tr '[:upper:]' '[:lower:]')"
+fi
 
 if [ ! -f "docker-compose.yml" ]; then
   echo -e "${YELLOW}Notice: docker-compose.yml not found in current directory (${PWD}).${RESET}"
   INSTALL_DIR=$(prompt_with_default "Directory to install SecretVault" "secretvault")
 
   if [ ! -d "$INSTALL_DIR" ]; then
-    echo "Creating directory '$INSTALL_DIR' and fetching SecretVault repository..."
-    if [ "$RELEASE_REF" = "main" ]; then
-      echo -e "${YELLOW}WARNING (SV-AUD-012): --ref / SECRETVAULT_RELEASE_TAG not set — fetching mutable 'main'. Pass --ref <40-char-commit-sha> for an immutable install.${RESET}"
-      git clone --depth 1 --branch "$RELEASE_REF" "$REPO_URL" "$INSTALL_DIR"
-    elif [[ "$RELEASE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
-      RELEASE_REF="$(printf '%s' "$RELEASE_REF" | tr '[:upper:]' '[:lower:]')"
-      echo -e "${GREEN}Fetching immutable release ref '${RELEASE_REF}'.${RESET}"
-      git init -b main "$INSTALL_DIR"
-      git -C "$INSTALL_DIR" remote add origin "$REPO_URL"
-      git -C "$INSTALL_DIR" fetch --depth 1 origin "$RELEASE_REF"
-      # Attach to branch 'main' without clobbering an existing branch so upgrade-server.sh works.
-      git -C "$INSTALL_DIR" checkout -b main "$RELEASE_REF"
-    else
-      echo -e "${RED}Error: release ref '${RELEASE_REF}' must be an exact 40-character commit SHA; mutable refs are refused.${RESET}" >&2
-      exit 1
+    if [ -z "$RELEASE_REF" ]; then
+      RELEASE_REF="$(resolve_latest_release "$REPO_URL")" || exit 1
     fi
+    echo "Creating directory '$INSTALL_DIR' and fetching SecretVault repository..."
+    echo -e "${GREEN}Fetching immutable release ref '${RELEASE_REF}'.${RESET}"
+    git init -b main "$INSTALL_DIR"
+    git -C "$INSTALL_DIR" remote add origin "$REPO_URL"
+    git -C "$INSTALL_DIR" fetch --depth 1 origin "$RELEASE_REF"
+    # Attach to branch 'main' without clobbering an existing branch so upgrade-server.sh works.
+    git -C "$INSTALL_DIR" checkout -b main "$RELEASE_REF"
   fi
   cd "$INSTALL_DIR"
   echo -e "${GREEN}✓ Working directory set to ${PWD}.${RESET}\n"
@@ -425,6 +473,14 @@ HELPER_REF="$RELEASE_REF"
 if [ -d .git ]; then
   _helper_head="$(git -C "$PWD" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$_helper_head" ] && HELPER_REF="$_helper_head"
+fi
+if [ -z "$HELPER_REF" ]; then
+  if [ -n "$SV_SCRIPT_PATH" ] && [ -f "$SV_SCRIPT_PATH" ] && [ ! -L "$SV_SCRIPT_PATH" ] && [ -f "$(dirname -- "$SV_SCRIPT_PATH")/scripts/deploy-common.sh" ]; then
+    HELPER_REF="local"
+  else
+    RELEASE_REF="$(resolve_latest_release "$REPO_URL")" || exit 1
+    HELPER_REF="$RELEASE_REF"
+  fi
 fi
 load_deploy_common "$PWD" "$HELPER_REF" || {
   echo -e "${RED}Error: could not load scripts/deploy-common.sh at ref '${HELPER_REF}' (fetch failed or incomplete). Aborting; no configuration was changed.${RESET}" >&2

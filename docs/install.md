@@ -48,7 +48,7 @@ Deploy SecretVault with interactive guided prompts for master keys, admin passwo
 curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-server.sh | bash
 ```
 
-To pin the installer to an exact commit instead of following `main`, pass `--ref <40-char-commit-sha>` (the same flag works with `install-client.sh` and `upgrade-server.sh`). Git is required.
+The `curl` URL stays on `main` to fetch the installer script itself; by default it installs the latest GitHub Release (resolved to its immutable 40-character commit SHA) and stops with an error if the release lookup fails or is rate-limited. To pin a specific commit instead, pass `--ref <40-char-commit-sha>` (the same flag works with `install-client.sh` and `upgrade-server.sh`). Git is required.
 
 From the deployment directory, running the installer again starts
 reconfiguration. If launched elsewhere, enter the existing install's directory
@@ -132,7 +132,7 @@ Run the installer and choose backend **1) Bundled Local PostgreSQL**:
 curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-server.sh | bash
 ```
 
-To pin the installer to an exact commit instead of following `main`, pass `--ref <40-char-commit-sha>` (the same flag works with `install-client.sh` and `upgrade-server.sh`). Git is required.
+The `curl` URL stays on `main` to fetch the installer script itself; by default it installs the latest GitHub Release (resolved to its immutable 40-character commit SHA) and stops with an error if the release lookup fails or is rate-limited. To pin a specific commit instead, pass `--ref <40-char-commit-sha>` (the same flag works with `install-client.sh` and `upgrade-server.sh`). Git is required.
 
 In bundled mode the installer:
 

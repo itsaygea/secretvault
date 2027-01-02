@@ -5,10 +5,11 @@
 # Supports:
 # curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/install-client.sh | bash
 #
-# Supply-chain hardening (SV-AUD-012): for an immutable install, pass
-#   --ref <40-char commit SHA>
-# or export SECRETVAULT_RELEASE_TAG=<40-char commit SHA>. Requires git.
-# Without either value this falls back to `main` and prints a warning.
+# Supply-chain hardening (SV-AUD-012): without --ref or SECRETVAULT_RELEASE_TAG,
+# this resolves the latest GitHub Release tag to its 40-char commit SHA and
+# refuses to fall back to `main` if lookup fails or is rate-limited.
+# For an explicit commit, pass --ref <40-char commit SHA> or export
+# SECRETVAULT_RELEASE_TAG=<40-char commit SHA>. Requires git.
 # ==============================================================================
 
 set -euo pipefail
@@ -90,24 +91,100 @@ main() {
   }
   trap cleanup EXIT
 
-  # SV-AUD-012: prefer an immutable 40-char commit SHA (--ref or
-  # SECRETVAULT_RELEASE_TAG) over mutable `main`.
-  RELEASE_REF="${CLI_REF:-${SECRETVAULT_RELEASE_TAG:-main}}"
-
-  echo -e "${CYAN}Cloning repository...${RESET}"
-  if [ "$RELEASE_REF" = "main" ]; then
-    echo -e "${YELLOW}WARNING (SV-AUD-012): --ref / SECRETVAULT_RELEASE_TAG not set — fetching mutable 'main'. Pass --ref <40-char-commit-sha> for an immutable install.${RESET}"
-    git clone --depth 1 --branch "$RELEASE_REF" https://github.com/itsaygea/secretvault.git "$TMP_DIR" &>/dev/null
-  elif [[ "$RELEASE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+  # SV-AUD-012: resolve an immutable 40-char commit SHA from --ref,
+  # SECRETVAULT_RELEASE_TAG, or the latest GitHub Release. Never falls back to main.
+  REPO_URL="https://github.com/itsaygea/secretvault.git"
+  RELEASE_REF="${CLI_REF:-${SECRETVAULT_RELEASE_TAG:-}}"
+  EXPLICIT_REF=true
+  if [ -z "$RELEASE_REF" ]; then
+    EXPLICIT_REF=false
+    if ! command -v curl &>/dev/null; then
+      echo -e "${RED}Error: curl is required to resolve the latest SecretVault release. Install curl or pass --ref <40-char-commit-sha>.${RESET}" >&2
+      exit 1
+    fi
+    API_URL="${SECRETVAULT_UPDATE_API_URL:-https://api.github.com/repos/itsaygea/secretvault/releases/latest}"
+    PROTO='=https'
+    case "$API_URL" in
+      https://*) ;;
+      http://*) PROTO='=http' ;;
+      *)
+        echo -e "${RED}Error: unsupported release API URL '${API_URL}'.${RESET}" >&2
+        exit 1
+        ;;
+    esac
+    REL_RESP="$(curl --silent --show-error --location --proto "$PROTO" --tlsv1.2 \
+      --max-time 30 -H 'Accept: application/vnd.github+json' \
+      -H 'User-Agent: secretvault-client-installer' -w $'\n%{http_code}' "$API_URL" 2>&1)" || {
+      echo -e "${RED}Error: failed to look up the latest GitHub Release from ${API_URL}: ${REL_RESP}${RESET}" >&2
+      exit 1
+    }
+    REL_CODE="${REL_RESP##*$'\n'}"
+    REL_BODY="${REL_RESP%$'\n'*}"
+    if [ "$REL_CODE" = "403" ] || [ "$REL_CODE" = "429" ]; then
+      echo -e "${RED}Error: GitHub API rate limit exceeded (HTTP ${REL_CODE}) while looking up the latest release. Pass --ref <40-char-commit-sha> or retry later.${RESET}" >&2
+      exit 1
+    fi
+    if [ "$REL_CODE" != "200" ]; then
+      echo -e "${RED}Error: latest GitHub Release lookup failed (HTTP ${REL_CODE}) from ${API_URL}. Pass --ref <40-char-commit-sha> or retry later.${RESET}" >&2
+      exit 1
+    fi
+    REL_TAG="$(printf '%s' "$REL_BODY" | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+    if [ -z "$REL_TAG" ] || [[ ! "$REL_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      echo -e "${RED}Error: latest GitHub Release response did not contain a valid tag_name.${RESET}" >&2
+      exit 1
+    fi
+    LS_OUT="$(git ls-remote --tags "$REPO_URL" "refs/tags/${REL_TAG}" "refs/tags/${REL_TAG}^{}" 2>/dev/null || true)"
+    RELEASE_REF="$(printf '%s\n' "$LS_OUT" | awk -v ref="refs/tags/${REL_TAG}^{}" '$2 == ref { print $1; exit }')"
+    [ -n "$RELEASE_REF" ] || RELEASE_REF="$(printf '%s\n' "$LS_OUT" | awk -v ref="refs/tags/${REL_TAG}" '$2 == ref { print $1; exit }')"
+    if [[ ! "$RELEASE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+      echo -e "${RED}Error: could not resolve release tag '${REL_TAG}' to a 40-character commit SHA.${RESET}" >&2
+      exit 1
+    fi
     RELEASE_REF="$(printf '%s' "$RELEASE_REF" | tr '[:upper:]' '[:lower:]')"
-    echo -e "${GREEN}Fetching immutable release ref '${RELEASE_REF}'.${RESET}"
-    git clone --depth 1 https://github.com/itsaygea/secretvault.git "$TMP_DIR" &>/dev/null
-    git -C "$TMP_DIR" fetch --depth 1 origin "$RELEASE_REF" &>/dev/null
-    git -C "$TMP_DIR" checkout "$RELEASE_REF" &>/dev/null
-  else
+  elif [[ ! "$RELEASE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
     echo -e "${RED}Error: release ref '${RELEASE_REF}' must be an exact 40-character commit SHA; mutable refs are refused.${RESET}" >&2
     exit 1
+  else
+    RELEASE_REF="$(printf '%s' "$RELEASE_REF" | tr '[:upper:]' '[:lower:]')"
   fi
+
+  INSTALL_MARKER="$HOME/.local/share/secretvault-cli/current-commit"
+  if [ "$EXPLICIT_REF" = false ] && [ -f "$INSTALL_MARKER" ]; then
+    INSTALLED_COMMIT="$(tr -d '[:space:]' < "$INSTALL_MARKER" | tr '[:upper:]' '[:lower:]')"
+    if [[ "$INSTALLED_COMMIT" =~ ^[0-9a-f]{40}$ ]] && [ "$INSTALLED_COMMIT" != "$RELEASE_REF" ]; then
+      API_URL="${SECRETVAULT_UPDATE_API_URL:-https://api.github.com/repos/itsaygea/secretvault/releases/latest}"
+      COMPARE_URL="${API_URL%/releases/latest}/compare/${RELEASE_REF}...${INSTALLED_COMMIT}"
+      PROTO='=https'
+      case "$COMPARE_URL" in https://*) ;; *) PROTO='=http' ;; esac
+      CMP_RESP="$(curl --silent --show-error --location --proto "$PROTO" --tlsv1.2 \
+        --max-time 30 -H 'Accept: application/vnd.github+json' \
+        -H 'User-Agent: secretvault-client-installer' -w $'\n%{http_code}' "$COMPARE_URL" 2>&1)" || {
+        echo -e "${RED}Error: could not compare installed commit '${INSTALLED_COMMIT:0:12}…' with latest release '${RELEASE_REF:0:12}…'; no changes were made. Pass --ref <40-char-commit-sha> to target a specific commit.${RESET}" >&2
+        exit 1
+      }
+      CMP_CODE="${CMP_RESP##*$'\n'}"
+      CMP_BODY="${CMP_RESP%$'\n'*}"
+      if [ "$CMP_CODE" = "403" ] || [ "$CMP_CODE" = "429" ]; then
+        echo -e "${RED}Error: GitHub API rate limit exceeded (HTTP ${CMP_CODE}) while checking installed version. Pass --ref <40-char-commit-sha> or retry later.${RESET}" >&2
+        exit 1
+      fi
+      if [ "$CMP_CODE" != "200" ]; then
+        echo -e "${RED}Error: could not compare installed commit '${INSTALLED_COMMIT:0:12}…' with latest release '${RELEASE_REF:0:12}…' (HTTP ${CMP_CODE}); no changes were made. Pass --ref <40-char-commit-sha> to target a specific commit.${RESET}" >&2
+        exit 1
+      fi
+      CMP_STATUS="$(printf '%s' "$CMP_BODY" | grep -oE '"status"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+      if [ "$CMP_STATUS" = "ahead" ]; then
+        echo -e "${GREEN}Installed SecretVault CLI (${INSTALLED_COMMIT:0:12}…) is already ahead of the latest release (${RELEASE_REF:0:12}…). Nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit.${RESET}"
+        exit 0
+      fi
+    fi
+  fi
+
+  echo -e "${CYAN}Cloning repository...${RESET}"
+  echo -e "${GREEN}Fetching immutable release ref '${RELEASE_REF}'.${RESET}"
+  git clone --depth 1 "$REPO_URL" "$TMP_DIR" &>/dev/null
+  git -C "$TMP_DIR" fetch --depth 1 origin "$RELEASE_REF" &>/dev/null
+  git -C "$TMP_DIR" checkout "$RELEASE_REF" &>/dev/null
 
   cd "$TMP_DIR"
   echo -e "${CYAN}Installing dependencies...${RESET}"

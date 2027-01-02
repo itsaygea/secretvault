@@ -69,9 +69,13 @@ describe("install-client.sh PATH registration", () => {
   });
 });
 
-describe("SV-AUD-012 mutable-branch warning", () => {
-  it("prints a warning when falling back to mutable main", () => {
-    expect(server).toMatch(/fetching mutable 'main'/i);
-    expect(client).toMatch(/fetching mutable 'main'/i);
+describe("SV-AUD-012 latest-release default", () => {
+  it("resolves the latest GitHub Release and never falls back to mutable main", () => {
+    expect(server).toMatch(/releases\/latest/);
+    expect(client).toMatch(/releases\/latest/);
+    expect(server).toMatch(/rate limit/i);
+    expect(client).toMatch(/rate limit/i);
+    expect(server).not.toMatch(/fetching mutable 'main'/i);
+    expect(client).not.toMatch(/fetching mutable 'main'/i);
   });
 });

@@ -77,8 +77,8 @@ function runFakeInstaller(home: string, fakeBin: string, fakeRefreshFail = false
     HOME: home,
     PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ""}`,
     SECRETVAULT_NON_INTERACTIVE: "1",
+    SECRETVAULT_RELEASE_TAG: "0123456789abcdef0123456789abcdef01234567",
   };
-  delete env.SECRETVAULT_RELEASE_TAG;
   delete env.SECRETVAULT_TARBALL_SHA256;
   if (fakeRefreshFail) env.FAKE_REFRESH_FAIL = "1";
   return spawnSync("bash", [INSTALLER], { env, encoding: "utf8", timeout: 30_000 });

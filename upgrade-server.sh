@@ -5,7 +5,7 @@
 #
 # Updates an existing source-checkout deployment to an immutable GitHub commit.
 # The updater:
-#   - resolves main to a 40-character commit SHA when no ref is supplied;
+#   - resolves the latest GitHub Release tag to a 40-character commit SHA when no ref is supplied;
 #   - refuses tracked local changes and never uses reset --hard or down -v;
 #   - backs up .env, the project tree, the secretvault schema, and PostgreSQL
 #     globals before changing the checkout;
@@ -97,13 +97,15 @@ load_deploy_common() {
 
 readonly UPDATE_REPOSITORY="itsaygea/secretvault"
 readonly UPDATE_REPOSITORY_URL="https://github.com/${UPDATE_REPOSITORY}.git"
-UPDATE_API_URL="${SECRETVAULT_UPDATE_API_URL:-https://api.github.com/repos/${UPDATE_REPOSITORY}/commits/main}"
+UPDATE_API_URL="${SECRETVAULT_UPDATE_API_URL:-https://api.github.com/repos/${UPDATE_REPOSITORY}/releases/latest}"
 readonly COMMIT_SHA_RE='^[0-9a-fA-F]{40}$'
 
 APP_DIR="${SECRETVAULT_SERVER_DIR:-${SECRETVAULT_DEPLOY_DIR:-$PWD}}"
 DIR_EXPLICIT=false
 if [ -n "${SECRETVAULT_SERVER_DIR:-}${SECRETVAULT_DEPLOY_DIR:-}" ]; then DIR_EXPLICIT=true; fi
 RELEASE_REF="${SECRETVAULT_UPDATE_REF:-${SECRETVAULT_RELEASE_TAG:-}}"
+EXPLICIT_REF=false
+if [ -n "$RELEASE_REF" ]; then EXPLICIT_REF=true; fi
 BACKUP_ROOT="${SECRETVAULT_BACKUP_DIR:-}"
 COMPOSE_MODE="${SECRETVAULT_COMPOSE_MODE:-auto}"
 DRY_RUN=false
@@ -151,7 +153,7 @@ Usage:
 
 Options:
   --dir <path>       Existing SecretVault source checkout (default: current dir)
-  --ref <sha>        Exact 40-character release commit; otherwise main is resolved
+  --ref <sha>        Exact 40-character release commit; otherwise latest release is resolved
   --backup-dir <dir> Backup root (default: sibling <dir>-backups)
   --yes              Skip the final confirmation prompt
   --dry-run          Resolve and validate the update plan without changing files
@@ -182,6 +184,7 @@ parse_args() {
       --ref)
         [ "$#" -ge 2 ] || die "--ref requires a 40-character commit SHA"
         RELEASE_REF="$2"
+        EXPLICIT_REF=true
         shift 2
         ;;
       --backup-dir)
@@ -417,15 +420,34 @@ validate_commit() {
 resolve_release_ref() {
   if [ -z "$RELEASE_REF" ]; then
     require_command curl
-    local payload="" proto='=https'
-    case "$UPDATE_API_URL" in https://*) ;; *) proto='=http' ;; esac
-    payload="$(curl --fail --silent --show-error --location --proto "$proto" --tlsv1.2 \
+    require_command git
+    local proto='=https' resp="" code="" body="" tag="" ls_out=""
+    case "$UPDATE_API_URL" in
+      https://*) ;;
+      http://*) proto='=http' ;;
+      *) die "unsupported release API URL '${UPDATE_API_URL}'" ;;
+    esac
+    resp="$(curl --silent --show-error --location --proto "$proto" --tlsv1.2 \
       --max-time 30 -H 'Accept: application/vnd.github+json' \
-      -H 'User-Agent: secretvault-server-updater' "$UPDATE_API_URL")"
-    RELEASE_REF="$(printf '%s' "$payload" \
-      | grep -oE '"sha"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]{40}"' \
+      -H 'User-Agent: secretvault-server-updater' -w $'\n%{http_code}' "$UPDATE_API_URL" 2>&1)" \
+      || die "failed to look up the latest GitHub Release from ${UPDATE_API_URL}: ${resp}"
+    code="${resp##*$'\n'}"
+    body="${resp%$'\n'*}"
+    if [ "$code" = "403" ] || [ "$code" = "429" ]; then
+      die "GitHub API rate limit exceeded (HTTP ${code}) while looking up the latest release; pass --ref <40-char-commit-sha> or retry later"
+    fi
+    [ "$code" = "200" ] || die "latest GitHub Release lookup failed (HTTP ${code}) from ${UPDATE_API_URL}; pass --ref <40-char-commit-sha> or retry later"
+    tag="$(printf '%s' "$body" \
+      | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"[^"]+"' \
       | head -n 1 \
-      | sed -E 's/.*"([0-9a-fA-F]{40})"/\1/' || true)"
+      | sed -E 's/.*"([^"]+)"$/\1/' || true)"
+    [ -n "$tag" ] && [[ "$tag" =~ ^[A-Za-z0-9._-]+$ ]] \
+      || die "latest GitHub Release response did not contain a valid tag_name"
+    ls_out="$(git ls-remote --tags "$UPDATE_REPOSITORY_URL" "refs/tags/${tag}" "refs/tags/${tag}^{}" 2>/dev/null || true)"
+    RELEASE_REF="$(printf '%s\n' "$ls_out" | awk -v ref="refs/tags/${tag}^{}" '$2 == ref { print $1; exit }')"
+    [ -n "$RELEASE_REF" ] || RELEASE_REF="$(printf '%s\n' "$ls_out" | awk -v ref="refs/tags/${tag}" '$2 == ref { print $1; exit }')"
+    validate_commit "$RELEASE_REF" \
+      || die "could not resolve release tag '${tag}' to a 40-character commit SHA"
   fi
   validate_commit "$RELEASE_REF" || die "release ref must be an exact 40-character commit SHA; mutable tags are refused"
   RELEASE_REF="$(printf '%s' "$RELEASE_REF" | tr '[:upper:]' '[:lower:]')"
@@ -944,6 +966,13 @@ main() {
     exit 0
   fi
 
+  if [ "$EXPLICIT_REF" = false ] && \
+     git -C "$APP_DIR" cat-file -e "${RELEASE_REF}^{commit}" 2>/dev/null && \
+     git -C "$APP_DIR" merge-base --is-ancestor "$RELEASE_REF" "$current_commit" 2>/dev/null; then
+    ok "deployment checkout (${current_commit:0:12}…) is already ahead of the latest release (${RELEASE_REF:0:12}…); nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit."
+    exit 0
+  fi
+
   verify_compose_config || die "current Compose configuration is invalid; no update was attempted"
   confirm_plan
   if [ "$DRY_RUN" = true ]; then
@@ -959,6 +988,11 @@ main() {
   # (sole-difference validated) so the fast-forward below can apply.
   heal_legacy_bundled_init
   fetch_release
+  if [ "$EXPLICIT_REF" = false ] && \
+     git -C "$APP_DIR" merge-base --is-ancestor "$RELEASE_REF" "$current_commit" 2>/dev/null; then
+    ok "deployment checkout (${current_commit:0:12}…) is already ahead of the latest release (${RELEASE_REF:0:12}…); nothing was changed. Pass --ref <40-char-commit-sha> to target a specific commit."
+    exit 0
+  fi
   if [ "$TRACKED_DIRTY" = true ]; then
     adopt_matching_release "$RELEASE_REF"
   else
