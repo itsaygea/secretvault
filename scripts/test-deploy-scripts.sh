@@ -84,9 +84,12 @@ cat > "$STUB_BIN/git" <<'EOF'
 #!/usr/bin/env bash
 # Redirect only fetch (to a local bare test remote); delegate everything else.
 if [ "${1:-}" = "-C" ] && [ "${3:-}" = "fetch" ]; then
-  _dir="$2"; _sha=""
-  for _a in "$@"; do _sha="$_a"; done
-  exec "$REAL_GIT" -C "$_dir" fetch --no-tags "$TEST_REMOTE" "$_sha"
+  _dir="$2"; _sha=""; _unshallow=""
+  for _a in "$@"; do
+    [ "$_a" = "--unshallow" ] && _unshallow="--unshallow"
+    _sha="$_a"
+  done
+  exec "$REAL_GIT" -C "$_dir" fetch --no-tags ${_unshallow:+"$_unshallow"} "$TEST_REMOTE" "$_sha"
 fi
 exec "$REAL_GIT" "$@"
 EOF
@@ -1103,6 +1106,84 @@ assert_contains "r3 install-server missing git message" "$SB/srv-nogit.log" "git
 env -i HOME="$SB" PATH="$SB/nogit" "$(command -v bash)" "$REPO_ROOT/install-client.sh" > "$SB/cli-nogit.log" 2>&1; rc=$?
 assert_ne "r4 install-client fails without git" "$rc" 0
 assert_contains "r4 install-client missing git message" "$SB/cli-nogit.log" "git is required"
+
+echo "== installers: refuse SECRETVAULT_TARBALL_SHA256 and parse --ref= =="
+SECRETVAULT_TARBALL_SHA256=deadbeef bash "$REPO_ROOT/install-server.sh" > "$SB/srv-tar.log" 2>&1; rc=$?
+assert_ne "r5 install-server refuses SECRETVAULT_TARBALL_SHA256" "$rc" 0
+assert_contains "r5 install-server tarball error" "$SB/srv-tar.log" "SECRETVAULT_TARBALL_SHA256"
+SECRETVAULT_TARBALL_SHA256=deadbeef bash "$REPO_ROOT/install-client.sh" > "$SB/cli-tar.log" 2>&1; rc=$?
+assert_ne "r6 install-client refuses SECRETVAULT_TARBALL_SHA256" "$rc" 0
+assert_contains "r6 install-client tarball error" "$SB/cli-tar.log" "SECRETVAULT_TARBALL_SHA256"
+bash "$REPO_ROOT/install-server.sh" --ref=main > "$SB/srv-refeq.log" 2>&1; rc=$?
+assert_ne "r7 install-server rejects --ref=main" "$rc" 0
+assert_contains "r7 install-server --ref= error" "$SB/srv-refeq.log" "40-character commit SHA"
+bash "$REPO_ROOT/install-client.sh" --ref=v0.2.0 > "$SB/cli-refeq.log" 2>&1; rc=$?
+assert_ne "r8 install-client rejects --ref=tag" "$rc" 0
+assert_contains "r8 install-client --ref= error" "$SB/cli-refeq.log" "40-character commit SHA"
+
+echo "== regression: install-server --ref=<sha> is on main and upgradable =="
+SB="$WORK/r9"; mkdir -p "$SB/src" "$SB/parent" "$SB/backups"
+cp "$REPO_ROOT/docker-compose.yml" "$REPO_ROOT/docker-compose.bundled.yml" "$SB/src/"
+mkdir -p "$SB/src/scripts" "$SB/src/bundled"
+cp "$REPO_ROOT/scripts/deploy-common.sh" "$SB/src/scripts/"
+cp "$REPO_ROOT/bundled/postgres-init.sql" "$SB/src/bundled/"
+"$REAL_GIT" -C "$SB/src" init -q -b main
+"$REAL_GIT" -C "$SB/src" config user.email test@example.com
+"$REAL_GIT" -C "$SB/src" config user.name test
+"$REAL_GIT" -C "$SB/src" add -A
+"$REAL_GIT" -C "$SB/src" commit -q -m "release 1"
+PREV_SHA="$("$REAL_GIT" -C "$SB/src" rev-parse HEAD)"
+printf '# release 2\n' > "$SB/src/README.md"
+"$REAL_GIT" -C "$SB/src" add README.md
+"$REAL_GIT" -C "$SB/src" commit -q -m "release 2"
+NEXT_SHA="$("$REAL_GIT" -C "$SB/src" rev-parse HEAD)"
+"$REAL_GIT" clone -q --bare "$SB/src" "$SB/remote.git"
+"$REAL_GIT" -C "$SB/remote.git" config uploadpack.allowReachableSHA1InWant true
+"$REAL_GIT" -C "$SB/remote.git" config uploadpack.allowAnySHA1InWant true
+# Stub git for install/upgrade redirects only the GitHub URL via insteadOf.
+# Answers: dir=app, key=1(gen), backend=1(bundled), admin=1(gen), cors, egress, egress Y, host.
+( PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="$SB/remote.git" \
+    DOCKER_STUB_LOG="$SB/docker.log" \
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="url.file://$SB/remote.git.insteadOf" \
+    GIT_CONFIG_VALUE_0="https://github.com/itsaygea/secretvault.git" \
+    PTYRUN_WAIT_FOR="Directory to install SecretVault" \
+    pty_run "$SB/parent" 'app\n1\n1\n1\nhttp://localhost:3004\n\nY\n127.0.0.1\n' "$SB/install.log" \
+    bash "$REPO_ROOT/install-server.sh" "--ref=$PREV_SHA" ); rc=$?
+assert_eq "r9 install-server --ref= exits 0" "$rc" 0
+assert_eq "r9 pinned install is on main branch" "$("$REAL_GIT" -C "$SB/parent/app" branch --show-current)" "main"
+assert_eq "r9 pinned install is at PREV_SHA" "$("$REAL_GIT" -C "$SB/parent/app" rev-parse HEAD)" "$PREV_SHA"
+( PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="$SB/remote.git" \
+    SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+    bash "$REPO_ROOT/upgrade-server.sh" --dir "$SB/parent/app" --backup-dir "$SB/backups" --ref "$NEXT_SHA" --yes \
+    > "$SB/upgrade.log" 2>&1 ); rc=$?
+assert_eq "r9 upgrade after --ref install exits 0" "$rc" 0
+assert_eq "r9 upgraded checkout is at NEXT_SHA" "$("$REAL_GIT" -C "$SB/parent/app" rev-parse HEAD)" "$NEXT_SHA"
+assert_eq "r9 upgraded checkout is on main" "$("$REAL_GIT" -C "$SB/parent/app" branch --show-current)" "main"
+
+echo "== regression: upgrade-server handles existing detached commit on main, refuses off-main =="
+"$REAL_GIT" -C "$SB/parent/app" checkout -q --detach "$PREV_SHA"
+( PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="$SB/remote.git" \
+    SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+    bash "$REPO_ROOT/upgrade-server.sh" --dir "$SB/parent/app" --backup-dir "$SB/backups2" --ref "$NEXT_SHA" --yes \
+    > "$SB/upgrade-detached-main.log" 2>&1 ); rc=$?
+assert_eq "r10 upgrade detached-on-main exits 0" "$rc" 0
+assert_eq "r10 detached-on-main upgraded to NEXT_SHA" "$("$REAL_GIT" -C "$SB/parent/app" rev-parse HEAD)" "$NEXT_SHA"
+assert_eq "r10 detached-on-main attached to main" "$("$REAL_GIT" -C "$SB/parent/app" branch --show-current)" "main"
+
+"$REAL_GIT" -C "$SB/parent/app" checkout -q --orphan off-main
+"$REAL_GIT" -C "$SB/parent/app" config user.email test@example.com
+"$REAL_GIT" -C "$SB/parent/app" config user.name test
+"$REAL_GIT" -C "$SB/parent/app" commit -q -m "off main"
+OFF_SHA="$("$REAL_GIT" -C "$SB/parent/app" rev-parse HEAD)"
+"$REAL_GIT" -C "$SB/parent/app" checkout -q --detach "$OFF_SHA"
+( PATH="$STUB_BIN:$PATH" REAL_GIT="$REAL_GIT" TEST_REMOTE="$SB/remote.git" \
+    SECRETVAULT_COMPOSE_MODE=bundled DOCKER_STUB_LOG="$SB/docker.log" \
+    bash "$REPO_ROOT/upgrade-server.sh" --dir "$SB/parent/app" --backup-dir "$SB/backups3" --ref "$NEXT_SHA" --yes \
+    > "$SB/upgrade-detached-off.log" 2>&1 ); rc=$?
+assert_ne "r11 upgrade detached off-main exits non-zero" "$rc" 0
+assert_contains "r11 detached off-main message" "$SB/upgrade-detached-off.log" "not on main"
+assert_eq "r11 detached off-main left untouched" "$("$REAL_GIT" -C "$SB/parent/app" rev-parse HEAD)" "$OFF_SHA"
 
 echo ""
 echo "passed: $PASS_N  failed: $FAIL_N"

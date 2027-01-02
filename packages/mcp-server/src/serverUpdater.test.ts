@@ -108,8 +108,9 @@ describe("server updater safety contract (SV-AUD-015)", () => {
   it("fetches the full release history so merge-commit targets can fast-forward", () => {
     // Regression: --depth 1 fetches left FETCH_HEAD parentless, so applying a
     // merge-commit release died with "unrelated histories" (and re-shallowed
-    // complete checkouts). The fetch must not pass --depth.
-    expect(script).toMatch(/git -C "\$APP_DIR" fetch --no-tags "\$UPDATE_REPOSITORY_URL" "\$RELEASE_REF"/);
+    // complete checkouts). The fetch must unshallow shallow clones and never pass --depth.
+    expect(script).toMatch(/git -C "\$APP_DIR" fetch "\$\{fetch_args\[@\]\}" "\$UPDATE_REPOSITORY_URL" "\$RELEASE_REF"/);
+    expect(script).toMatch(/--unshallow/);
     expect(script).not.toMatch(/fetch --no-tags --depth/);
   });
 
@@ -119,7 +120,7 @@ describe("server updater safety contract (SV-AUD-015)", () => {
     // and verify readiness instead of exiting on the git state alone.
     expect(script).toMatch(/deployment checkout is already at/);
     expect(script).toMatch(/Re-applying can heal the checkout\/\.env and restart containers/);
-    expect(script).toMatch(/backup_all\n    heal_legacy_bundled_init\n    render_bundled_init_sql\n    deploy_release\n    ok "deployment re-applied and verified/);
+    expect(script).toMatch(/backup_all\n    heal_legacy_bundled_init\n[\s\S]*?    render_bundled_init_sql\n    deploy_release\n    ok "deployment re-applied and verified/);
   });
 
   it("checks host pg_dump/pg_dumpall before any work on external topologies", () => {

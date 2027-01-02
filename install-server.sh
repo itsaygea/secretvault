@@ -107,6 +107,11 @@ main() {
     echo -e "${RESET}"
   }
 
+  if [ -n "${SECRETVAULT_TARBALL_SHA256:-}" ]; then
+    echo -e "${RED}Error: SECRETVAULT_TARBALL_SHA256 is not supported (tarball installs were removed); use --ref <40-char-commit-sha> with git instead.${RESET}" >&2
+    exit 1
+  fi
+
   CLI_REF=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
@@ -114,6 +119,11 @@ main() {
         [ "$#" -ge 2 ] || { echo -e "${RED}Error: --ref requires a 40-character commit SHA.${RESET}" >&2; exit 1; }
         CLI_REF="$2"
         shift 2
+        ;;
+      --ref=*)
+        CLI_REF="${1#--ref=}"
+        [ -n "$CLI_REF" ] || { echo -e "${RED}Error: --ref requires a 40-character commit SHA.${RESET}" >&2; exit 1; }
+        shift
         ;;
       --help|-h)
         echo "Usage: install-server.sh [--ref <40-char-commit-sha>]"
@@ -392,9 +402,11 @@ if [ ! -f "docker-compose.yml" ]; then
     elif [[ "$RELEASE_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
       RELEASE_REF="$(printf '%s' "$RELEASE_REF" | tr '[:upper:]' '[:lower:]')"
       echo -e "${GREEN}Fetching immutable release ref '${RELEASE_REF}'.${RESET}"
-      git clone --depth 1 "$REPO_URL" "$INSTALL_DIR"
+      git init -b main "$INSTALL_DIR"
+      git -C "$INSTALL_DIR" remote add origin "$REPO_URL"
       git -C "$INSTALL_DIR" fetch --depth 1 origin "$RELEASE_REF"
-      git -C "$INSTALL_DIR" checkout "$RELEASE_REF"
+      # Attach to branch 'main' so subsequent upgrade-server.sh runs see a branch instead of detached HEAD.
+      git -C "$INSTALL_DIR" checkout -B main "$RELEASE_REF"
     else
       echo -e "${RED}Error: release ref '${RELEASE_REF}' must be an exact 40-character commit SHA; mutable refs are refused.${RESET}" >&2
       exit 1

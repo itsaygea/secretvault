@@ -23,6 +23,11 @@ main() {
 
   VERSION="v0.2.0"
 
+  if [ -n "${SECRETVAULT_TARBALL_SHA256:-}" ]; then
+    echo -e "${RED}Error: SECRETVAULT_TARBALL_SHA256 is not supported (tarball installs were removed); use --ref <40-char-commit-sha> with git instead.${RESET}" >&2
+    exit 1
+  fi
+
   CLI_REF=""
   SETUP_ARGS=()
   while [ "$#" -gt 0 ]; do
@@ -31,6 +36,11 @@ main() {
         [ "$#" -ge 2 ] || { echo -e "${RED}Error: --ref requires a 40-character commit SHA.${RESET}" >&2; exit 1; }
         CLI_REF="$2"
         shift 2
+        ;;
+      --ref=*)
+        CLI_REF="${1#--ref=}"
+        [ -n "$CLI_REF" ] || { echo -e "${RED}Error: --ref requires a 40-character commit SHA.${RESET}" >&2; exit 1; }
+        shift
         ;;
       *)
         SETUP_ARGS+=("$1")

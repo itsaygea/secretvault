@@ -15,15 +15,16 @@ describe.each([
     expect(text).toMatch(/set\s+-euo\s+pipefail/);
   });
 
-  it("requires git with a clear message and drops the tarball download path", () => {
+  it("requires git with a clear message, refuses SECRETVAULT_TARBALL_SHA256, and drops the tarball download path", () => {
     expect(text).toMatch(/command -v git/);
     expect(text).toMatch(/git is required/i);
-    expect(text).not.toMatch(/SECRETVAULT_TARBALL_SHA256/);
+    expect(text).toMatch(/SECRETVAULT_TARBALL_SHA256.*is not supported/);
     expect(text).not.toMatch(/\.tar\.gz/);
   });
 
-  it("supports an immutable 40-char commit ref via --ref and SECRETVAULT_RELEASE_TAG", () => {
+  it("supports an immutable 40-char commit ref via --ref, --ref=, and SECRETVAULT_RELEASE_TAG", () => {
     expect(text).toMatch(/--ref\)/);
+    expect(text).toMatch(/--ref=\*\)/);
     expect(text).toMatch(/SECRETVAULT_RELEASE_TAG/);
     expect(text).toMatch(/\[0-9a-fA-F\]\{40\}/);
   });
