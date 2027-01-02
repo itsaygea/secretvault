@@ -114,6 +114,15 @@ bash upgrade-server.sh --dry-run
 bash upgrade-server.sh --yes
 ```
 
+For an existing server, including an older checkout, the updater can discover
+the install and ask which one to upgrade:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/itsaygea/secretvault/main/upgrade-server.sh | bash
+```
+
+See [docs/upgrade.md](docs/upgrade.md) for pinned and unattended commands.
+
 ---
 
 ### Step 2: Connect Developer AI Tools & Clients
@@ -139,7 +148,7 @@ Manage secrets directly from your terminal or SSH shell using `secretvault` or `
 secretvault
 # (or typing securevault)
 
-# Auto-update CLI binaries to latest version
+# Update CLI binaries from the latest main commit
 secretvault update
 # (or typing securevault update)
 
@@ -152,6 +161,9 @@ secretvault secret create
 secretvault secret rotate
 secretvault secret delete
 ```
+
+`secretvault update` updates the CLI. Server upgrades use `upgrade-server.sh`;
+see [docs/upgrade.md](docs/upgrade.md).
 
 > 📖 **Full Installation Guide**: See **[docs/install.md](docs/install.md)** for detailed server options, PostgreSQL migrations, and Caddy HTTPS setup.
 

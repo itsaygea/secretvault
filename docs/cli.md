@@ -13,7 +13,7 @@ SecretVault CLI supports both `secretvault` and `securevault` command names:
 secretvault
 # (or securevault)
 
-# Auto-update CLI binaries to latest version
+# Update CLI binaries from the latest main commit
 secretvault update
 # (or securevault update)
 
@@ -109,13 +109,16 @@ Without `--env`, the injected env var name equals the secret name exactly as typ
 
 ## 5. CLI Auto-Updater (`secretvault update`)
 
-Update your CLI binaries to the latest release at any time:
+Update your CLI binaries to the latest `main` commit at any time:
 
 ```bash
 secretvault update
 ```
 
 The auto-updater resolves `main` to an immutable commit and compares it with the installed commit before downloading or rebuilding. If they match, it still refreshes the generated MCP launcher in place and exits without downloading, reinstalling, or rebuilding. When a newer commit exists, it downloads the installer from that exact commit and runs it non-interactively; the installer preserves the local credential file and developer-tool configurations and does not print or reconfigure credential values. After a successful non-interactive install, the installer invokes the newly installed CLI's internal launcher-refresh entry point. A refresh failure prints a clear warning and does not fail the install; re-run `secretvault update` or `secretvault setup` to repair the launcher. The refresh updates the generated MCP launcher (`~/.secretvault/mcp-launcher.sh`, or `~/.secretvault/mcp-launcher.cjs` on Windows) so its pinned `mcp-remote` version tracks the client release, and migrates legacy generated launchers (inline `--header` and older fail-open `--header-file` forms) to the canonical key-safe form in a single update while preserving their server URL and flags. Each launcher start reads `~/.secretvault/mcp-credential.key` and atomically writes a mode-`0600` header file at `~/.secretvault/mcp-headers.txt` (Windows has no POSIX file modes and relies on user-profile ACLs), then passes `--header-file`, so the key never appears in any process's argument list. The MCP launcher reads `~/.secretvault/mcp-credential.key` and the CLI reads `~/.secretvault/credential.json`, so both files need the new key when rotating it; the next launcher start rebuilds the header file. The simplest way is to re-run `secretvault setup`, answer `n` to keeping existing credentials, and leave the Client Key prompt blank to log in and provision a new key, which rewrites both files.
+
+This command updates the CLI only. Use [`docs/upgrade.md`](upgrade.md) to
+upgrade a SecretVault server.
 
 The installed commit is recorded at `~/.local/share/secretvault-cli/current-commit`. Existing installs created by the persistent-runtime installer can also be recognized from their runtime path, so the first no-op update does not need to rebuild them.
 
