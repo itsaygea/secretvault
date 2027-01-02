@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Unify `secretvault update` into one command that updates whatever is
+  installed: it detects a client install and/or a source-checkout server,
+  updates the server first via the existing `upgrade-server.sh` (keeping
+  the latest-release and no-downgrade rules), then the client. With no
+  arguments at a terminal it shows detected installs with from/to versions
+  and lets you confirm, pick another install, or type a server folder;
+  scripts/AI use `--component auto|server|client|both`, `--version`,
+  `--check`, `--dry-run`, `--yes`, and `--server-dir`, and a non-TTY run
+  without `--yes` changes nothing. Server-only hosts get a small marked
+  `secretvault update` shim from the server installer/upgrader (never
+  overwriting a foreign command); unreadable installs are reported with a
+  sudo hint instead of as absent, and registry-image (dist) servers are
+  detected and pointed at the registry-image procedure.
+
 ## 0.2.1 - 2027-01-02
 
 - Fix shared rate limiting with atomic PostgreSQL-backed counters and

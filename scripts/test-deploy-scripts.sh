@@ -19,6 +19,10 @@ done
 WORK="$(mktemp -d)"
 STUB_BIN="$WORK/stub-bin"
 mkdir -p "$STUB_BIN"
+# Isolate HOME so installer/upgrader writes (e.g. the server-only
+# `secretvault` shim) stay inside the sandbox, not the runner's real home.
+export HOME="$WORK/home"
+mkdir -p "$HOME"
 PASS_N=0
 FAIL_N=0
 
@@ -1381,6 +1385,71 @@ assert_ne "rel1 annotated tag obj != commit sha" "$REL_TAG_OBJ_SHA" "$REL_COMMIT
 assert_eq "rel1 install-server default release exits 0" "$rc" 0
 assert_eq "rel1 install-server checked out peeled commit" "$("$REAL_GIT" -C "$SB/rel-parent/app" rev-parse HEAD)" "$REL_COMMIT_SHA"
 assert_contains "rel1 install-server used releases/latest" "$SB/rel-srv-curl.log" "releases/latest"
+
+echo "== stage 2: server-only secretvault shim =="
+SHIM_WORK="$WORK/shim"
+mkdir -p "$SHIM_WORK/home/.local/bin" "$SHIM_WORK/server" "$SHIM_WORK/server2"
+cat > "$SHIM_WORK/server/upgrade-server.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$(dirname "$0")/stub-args.txt"
+EOF
+chmod +x "$SHIM_WORK/server/upgrade-server.sh"
+SHIM_SERVER_CANON="$(cd "$SHIM_WORK/server" && pwd -P)"
+SHIM_TARGET="$SHIM_WORK/home/.local/bin/secretvault"
+install_shim_for() {
+  ( HOME="$SHIM_WORK/home" bash -c '. "$1"; sv_install_server_shim "$2"' _ "$REPO_ROOT/scripts/deploy-common.sh" "$1" > "$2" 2>&1 )
+}
+install_shim_for "$SHIM_WORK/server" "$SHIM_WORK/install.log"; rc=$?
+assert_eq "shim install rc" "$rc" "0"
+assert_file "shim installed" "$SHIM_TARGET"
+assert_contains "shim carries marker" "$SHIM_TARGET" "# secretvault-server-shim:1"
+assert_contains "shim points at server checkout" "$SHIM_TARGET" "SERVER_DIR=$SHIM_SERVER_CANON"
+bash -n "$SHIM_TARGET"; rc=$?
+assert_eq "shim is valid bash" "$rc" "0"
+# A foreign command at the same path must never be overwritten.
+printf '#!/bin/sh\necho hand-written\n' > "$SHIM_TARGET"
+install_shim_for "$SHIM_WORK/server" "$SHIM_WORK/foreign.log"; rc=$?
+assert_eq "shim foreign-command rc" "$rc" "0"
+assert_contains "shim foreign note" "$SHIM_WORK/foreign.log" "leaving it untouched"
+assert_contains "shim foreign content preserved" "$SHIM_TARGET" "hand-written"
+assert_not_contains "shim foreign not replaced" "$SHIM_TARGET" "secretvault-server-shim"
+# Our own marked shim is refreshed when the server dir changes.
+rm -f "$SHIM_TARGET"
+install_shim_for "$SHIM_WORK/server" "$SHIM_WORK/install.log"; rc=$?
+assert_eq "shim reinstall rc" "$rc" "0"
+install_shim_for "$SHIM_WORK/server2" "$SHIM_WORK/refresh.log"; rc=$?
+assert_eq "shim refresh rc" "$rc" "0"
+assert_contains "shim refreshed to new server" "$SHIM_TARGET" "SERVER_DIR=$(cd "$SHIM_WORK/server2" && pwd -P)"
+rm -f "$SHIM_TARGET"
+install_shim_for "$SHIM_WORK/server" "$SHIM_WORK/install.log"; rc=$?
+assert_eq "shim restore rc" "$rc" "0"
+# Flag translation against a stub upgrader that records its arguments.
+rm -f "$SHIM_WORK/server/stub-args.txt"
+"$SHIM_TARGET" update --yes > "$SHIM_WORK/run-yes.log" 2>&1; rc=$?
+assert_eq "shim --yes rc" "$rc" "0"
+assert_contains "shim --yes passes --dir" "$SHIM_WORK/server/stub-args.txt" "--dir"
+assert_contains "shim --yes passes server dir" "$SHIM_WORK/server/stub-args.txt" "$SHIM_SERVER_CANON"
+assert_contains "shim --yes passes --yes" "$SHIM_WORK/server/stub-args.txt" "--yes"
+rm -f "$SHIM_WORK/server/stub-args.txt"
+"$SHIM_TARGET" update --check > "$SHIM_WORK/run-check.log" 2>&1; rc=$?
+assert_eq "shim --check rc" "$rc" "0"
+assert_contains "shim --check maps to --dry-run" "$SHIM_WORK/server/stub-args.txt" "--dry-run"
+rm -f "$SHIM_WORK/server/stub-args.txt"
+"$SHIM_TARGET" update --component client > "$SHIM_WORK/run-client.log" 2>&1; rc=$?
+assert_ne "shim --component client refused" "$rc" "0"
+assert_no_file "shim --component client never runs upgrader" "$SHIM_WORK/server/stub-args.txt"
+rm -f "$SHIM_WORK/server/stub-args.txt"
+"$SHIM_TARGET" update --version aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa --yes > "$SHIM_WORK/run-version.log" 2>&1; rc=$?
+assert_eq "shim --version rc" "$rc" "0"
+assert_contains "shim --version maps to --ref" "$SHIM_WORK/server/stub-args.txt" "--ref"
+assert_contains "shim --version passes sha" "$SHIM_WORK/server/stub-args.txt" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+rm -f "$SHIM_WORK/server/stub-args.txt"
+"$SHIM_TARGET" update > "$SHIM_WORK/run-bare.log" 2>&1; rc=$?
+assert_eq "shim bare update rc" "$rc" "0"
+assert_eq "shim bare update leaves dir to picker" "$(tr -d '[:space:]' < "$SHIM_WORK/server/stub-args.txt")" ""
+"$SHIM_TARGET" > "$SHIM_WORK/run-bare-command.log" 2>&1; rc=$?
+assert_eq "shim non-update command rc" "$rc" "1"
+assert_contains "shim non-update explains server-only" "$SHIM_WORK/run-bare-command.log" "server-only install"
 
 echo ""
 echo "passed: $PASS_N  failed: $FAIL_N"

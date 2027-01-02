@@ -1146,6 +1146,9 @@ if [ "$HEALTHY" = true ]; then
   echo -e "  ${CYAN}Next Step:${RESET} Run 'secretvault-mcp setup' on developer machines to"
   echo -e "             connect AI tools (Antigravity IDE, Claude Code, OpenCode)."
   echo -e "${GREEN}========================================================================${RESET}\n"
+  # Server-only hosts get `secretvault update` via a marked shim (never
+  # overwriting a foreign command); a shim failure must not fail the install.
+  sv_install_server_shim "$PWD" || echo -e "${YELLOW}Warning: could not install the 'secretvault update' shim; run 'bash upgrade-server.sh --yes' later to add it.${RESET}" >&2
 else
   echo -e "\n${RED}Error: SecretVault container started, but /health/ready check failed after $((MAX_ATTEMPTS * 2))s.${RESET}"
   echo "Check container logs using: ${DOCKER_COMPOSE_CMD[*]} ${COMPOSE_FILES[*]} logs secretvault-mcp"

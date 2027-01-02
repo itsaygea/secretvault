@@ -29,7 +29,7 @@ if (arg === "__refresh-mcp-launcher") {
 
 if (arg === "update" || arg === "upgrade") {
   const { handleUpdateCli } = await import("./cli/update.js");
-  await handleUpdateCli();
+  await handleUpdateCli({ args: process.argv.slice(3) });
   process.exit(process.exitCode ?? 0);
 }
 
@@ -59,6 +59,9 @@ Usage:
   secretvault setup                 Launch interactive developer tool setup wizard
   secretvault secret <subcommand>  Manage secrets (list, create, rotate, delete)
   secretvault run <args...>         Inject secrets into command execution
+  secretvault update [options]      Update whatever is installed (server first, then client)
+                                    --component auto|server|client|both, --version <sha|tag>,
+                                    --server-dir <path>, --check, --dry-run, --yes
   secretvault rotate-master-key     Re-encrypt stored database secrets
   secretvault migrate-envelopes     Re-wrap ciphertext to v2 context-bound envelopes (--verify-only)
   secretvault                       Start SecretVault MCP Server (requires environment vars)

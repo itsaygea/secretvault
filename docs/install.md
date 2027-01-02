@@ -373,6 +373,13 @@ services:
 
 ## Next Steps
 
+On server-only hosts the installer also places a marked
+`secretvault update` shim at `~/.local/bin/secretvault` (never overwriting
+a command SecretVault did not write), so the server can be updated with
+the same one command as everywhere else — see
+[CLI guide](cli.md#5-unified-updater-secretvault-update) and
+[Upgrade guide](upgrade.md).
+
 - **[Connect Claude Code / MCP & Developer SDK](usage.md)**
 - **[Security Model & Hardening](security.md)**
 - **[Backups & Maintenance](ops.md)**

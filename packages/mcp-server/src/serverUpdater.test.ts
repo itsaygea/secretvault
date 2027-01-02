@@ -120,7 +120,7 @@ describe("server updater safety contract (SV-AUD-015)", () => {
     // and verify readiness instead of exiting on the git state alone.
     expect(script).toMatch(/deployment checkout is already at/);
     expect(script).toMatch(/Re-applying can heal the checkout\/\.env and restart containers/);
-    expect(script).toMatch(/backup_all\n    heal_legacy_bundled_init\n[\s\S]*?    render_bundled_init_sql\n    deploy_release\n    ok "deployment re-applied and verified/);
+    expect(script).toMatch(/backup_all\n    heal_legacy_bundled_init\n[\s\S]*?    render_bundled_init_sql\n    deploy_release\n(?:    sv_install_server_shim[^\n]*\n)?    ok "deployment re-applied and verified/);
   });
 
   it("checks host pg_dump/pg_dumpall before any work on external topologies", () => {
