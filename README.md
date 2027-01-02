@@ -150,7 +150,7 @@ Manage secrets directly from your terminal or SSH shell using `secretvault` or `
 secretvault
 # (or typing securevault)
 
-# Update CLI binaries from the latest main commit
+# Update whatever is installed (server first, then CLI) to the latest release
 secretvault update
 # (or typing securevault update)
 
@@ -164,8 +164,9 @@ secretvault secret rotate
 secretvault secret delete
 ```
 
-`secretvault update` updates the CLI. Server upgrades use `upgrade-server.sh`;
-see [docs/upgrade.md](docs/upgrade.md).
+`secretvault update` updates whatever is installed — the CLI and/or a
+server checkout (server first, via `upgrade-server.sh`); see
+[docs/upgrade.md](docs/upgrade.md).
 
 > 📖 **Full Installation Guide**: See **[docs/install.md](docs/install.md)** for detailed server options, PostgreSQL migrations, and Caddy HTTPS setup.
 

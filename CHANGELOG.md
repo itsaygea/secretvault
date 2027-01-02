@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 - 2027-01-02
 
 - Unify `secretvault update` into one command that updates whatever is
   installed: it detects a client install and/or a source-checkout server,
@@ -15,6 +15,7 @@
   overwriting a foreign command); unreadable installs are reported with a
   sudo hint instead of as absent, and registry-image (dist) servers are
   detected and pointed at the registry-image procedure.
+  ([PR #33](https://github.com/itsaygea/secretvault/pull/33))
 
 ## 0.2.1 - 2027-01-02
 
