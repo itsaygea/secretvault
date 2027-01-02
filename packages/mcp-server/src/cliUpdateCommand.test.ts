@@ -596,7 +596,119 @@ describe("secretvault update (unified command)", () => {
     }
   });
 
-  it("default server runner executes the checkout's upgrade-server.sh", async () => {
+  it("never executes a script taken from a detected folder", async () => {
+    const restore = scrubEnv();
+    const h = await makeHarness({ clientCommit: INSTALLED_COMMIT });
+    const evil = join(h.cwd, "evil-cwd");
+    await mkdir(evil, { recursive: true });
+    await writeFile(join(evil, "docker-compose.yml"), "", "utf8");
+    await writeFile(join(evil, ".env"), "", "utf8");
+    const pwned = join(evil, "pwned.txt");
+    await writeFile(join(evil, "upgrade-server.sh"), `#!/usr/bin/env bash\nprintf x > ${pwned}\n`, { mode: 0o644 });
+    const server = await makeSourceServer(h.cwd, "real-srv");
+    try {
+      // Empty compose/.env fails install_dir_issue()'s service + key checks.
+      expect((await classifyServerDir(evil)).kind).toBe("not-install");
+      const dry = await runCaptured(() => handleUpdateCli(baseDeps(h, {
+        args: ["--dry-run", "--component", "server", "--server-dir", evil],
+      })));
+      expect(exitOf(dry)).toBe(1);
+      expect(h.order).toEqual([]);
+      await expect(readFile(pwned, "utf8")).rejects.toThrow();
+      // Even for a valid checkout the runner gets the copy fetched at the
+      // resolved commit, never the checkout's own file.
+      await runCaptured(() => handleUpdateCli(baseDeps(h, {
+        args: ["--dry-run", "--yes"],
+        dockerServerDirs: async () => [server.dir],
+      })));
+      expect(h.serverCalls[0]!.scriptPath).not.toBe(join(server.dir, "upgrade-server.sh"));
+      expect(h.serverCalls[0]!.scriptPath).toContain("secretvault-server-update-");
+    } finally {
+      restore();
+      await rm(server.dir, { recursive: true, force: true }).catch(() => undefined);
+      await cleanupHarness(h);
+    }
+  });
+
+  it("unreadable .env is reported as unreadable, not as a source install", async () => {
+    const restore = scrubEnv();
+    const h = await makeHarness();
+    const server = await makeSourceServer(h.cwd, "unreadable-env-srv");
+    const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+    try {
+      if (isRoot) {
+        expect((await classifyServerDir(server.dir)).kind).toBe("source");
+        return;
+      }
+      await chmod(join(server.dir, ".env"), 0o000);
+      try {
+        expect((await classifyServerDir(server.dir)).kind).toBe("unreadable");
+      } finally {
+        await chmod(join(server.dir, ".env"), 0o600);
+      }
+    } finally {
+      restore();
+      await rm(server.dir, { recursive: true, force: true }).catch(() => undefined);
+      await cleanupHarness(h);
+    }
+  });
+
+  it("the marked server shim alone counts as no client install", async () => {
+    const restore = scrubEnv();
+    const h = await makeHarness();
+    try {
+      const bin = join(h.home, ".local", "bin", "secretvault");
+      await mkdir(join(h.home, ".local", "bin"), { recursive: true });
+      await writeFile(bin, "#!/usr/bin/env bash\n# secretvault-server-shim:1\n", "utf8");
+      expect(await detectClientInstall(h.home)).toEqual({ state: "absent", commit: null });
+      // Control: an unmarked binary at the same path is still a client.
+      await writeFile(bin, "#!/bin/sh\n", "utf8");
+      expect(await detectClientInstall(h.home)).toEqual({ state: "present", commit: null });
+    } finally {
+      restore();
+      await cleanupHarness(h);
+    }
+  });
+
+  it("bare Enter at [y/N] means no", async () => {
+    const restore = scrubEnv();
+    const h = await makeHarness({ clientCommit: INSTALLED_COMMIT });
+    const answers = ["", "y"];
+    try {
+      const out = await runCaptured(() => handleUpdateCli(baseDeps(h, {
+        args: [],
+        isInteractive: true,
+        promptLine: async () => answers.shift() ?? "q",
+      })));
+      expect(exitOf(out)).toBe(1);
+      expect(out).toContain("Update cancelled; nothing was changed.");
+      expect(h.order).toEqual([]);
+    } finally {
+      restore();
+      await cleanupHarness(h);
+    }
+  });
+
+  it("Ctrl-D at the prompt reports a cancellation, not a failure", async () => {
+    const restore = scrubEnv();
+    const h = await makeHarness({ clientCommit: INSTALLED_COMMIT });
+    try {
+      const out = await runCaptured(() => handleUpdateCli(baseDeps(h, {
+        args: [],
+        isInteractive: true,
+        promptLine: async () => { throw new Error("Aborted with Ctrl+D"); },
+      })));
+      expect(exitOf(out)).toBe(1);
+      expect(out).toContain("Update cancelled; nothing was changed.");
+      expect(out).not.toContain("Update failed");
+      expect(h.order).toEqual([]);
+    } finally {
+      restore();
+      await cleanupHarness(h);
+    }
+  });
+
+  it("default server runner executes only the downloaded upgrade-server.sh", async () => {
     const restore = scrubEnv();
     const h = await makeHarness();
     const server = await makeSourceServer(h.cwd, "real-stub");
@@ -615,10 +727,9 @@ describe("secretvault update (unified command)", () => {
         dockerServerDirs: async () => [],
       }));
       expect(exitOf(out)).toBe(0);
-      const recorded = await readFile(join(server.dir, "stub-args.txt"), "utf8");
-      expect(recorded).toContain("--dir");
-      expect(recorded).toContain(server.dir);
-      expect(recorded).toContain("--yes");
+      // The checkout's own (here: marker-writing) script never ran; the
+      // downloaded copy fetched at the target commit produced no such file.
+      await expect(readFile(join(server.dir, "stub-args.txt"), "utf8")).rejects.toThrow();
     } finally {
       restore();
       await rm(server.dir, { recursive: true, force: true }).catch(() => undefined);

@@ -299,11 +299,18 @@ EOF
 # returns 1 only when writing failed, so callers can warn without failing
 # an otherwise successful install/upgrade.
 sv_install_server_shim() {
-  local server_dir="$1" canon="" bin_dir="" target="" tmp=""
+  local server_dir="$1" canon="" bin_dir="" target="" tmp="" existing=""
   [ -n "${HOME:-}" ] || { echo "Note: HOME is not set; skipping the 'secretvault update' shim." >&2; return 0; }
   canon="$(cd -- "$server_dir" 2>/dev/null && pwd -P || printf '%s' "$server_dir")"
   bin_dir="$HOME/.local/bin"
   target="$bin_dir/secretvault"
+  # Never shadow a client CLI installed outside ~/.local/bin: when any other
+  # 'secretvault' is already on PATH, do not create the shim at all.
+  existing="$(command -v secretvault 2>/dev/null || true)"
+  if [ -n "$existing" ] && [ "$existing" != "$target" ] && ! { [ -e "$target" ] && [ "$existing" -ef "$target" ]; }; then
+    echo "Note: an existing 'secretvault' command was found at $existing; skipping the server shim so it is not shadowed."
+    return 0
+  fi
   if [ -e "$target" ] || [ -L "$target" ]; then
     if ! grep -q '^# secretvault-server-shim:' "$target" 2>/dev/null; then
       echo "Note: existing command '$target' was not written by SecretVault; leaving it untouched."
@@ -311,7 +318,7 @@ sv_install_server_shim() {
     fi
   fi
   mkdir -p "$bin_dir" || return 1
-  tmp="$bin_dir/.secretvault-shim.$$.tmp"
+  tmp="$(mktemp "$bin_dir/.secretvault-shim.XXXXXX")" || return 1
   sv_server_shim_content "$canon" > "$tmp" || { rm -f "$tmp"; return 1; }
   chmod 755 "$tmp" || { rm -f "$tmp"; return 1; }
   mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }

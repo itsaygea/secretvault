@@ -1397,7 +1397,9 @@ chmod +x "$SHIM_WORK/server/upgrade-server.sh"
 SHIM_SERVER_CANON="$(cd "$SHIM_WORK/server" && pwd -P)"
 SHIM_TARGET="$SHIM_WORK/home/.local/bin/secretvault"
 install_shim_for() {
-  ( HOME="$SHIM_WORK/home" bash -c '. "$1"; sv_install_server_shim "$2"' _ "$REPO_ROOT/scripts/deploy-common.sh" "$1" > "$2" 2>&1 )
+  # Clean PATH: a real 'secretvault' on the runner's PATH must not suppress
+  # the shim here (that case has its own test below).
+  ( HOME="$SHIM_WORK/home" bash -c 'export PATH=/usr/bin:/bin; . "$1"; sv_install_server_shim "$2"' _ "$REPO_ROOT/scripts/deploy-common.sh" "$1" > "$2" 2>&1 )
 }
 install_shim_for "$SHIM_WORK/server" "$SHIM_WORK/install.log"; rc=$?
 assert_eq "shim install rc" "$rc" "0"
@@ -1450,6 +1452,31 @@ assert_eq "shim bare update leaves dir to picker" "$(tr -d '[:space:]' < "$SHIM_
 "$SHIM_TARGET" > "$SHIM_WORK/run-bare-command.log" 2>&1; rc=$?
 assert_eq "shim non-update command rc" "$rc" "1"
 assert_contains "shim non-update explains server-only" "$SHIM_WORK/run-bare-command.log" "server-only install"
+# Blocker: a client CLI outside ~/.local/bin must not be shadowed — with any
+# other 'secretvault' on PATH the shim is not created at all.
+mkdir -p "$SHIM_WORK/global-bin"
+printf '#!/bin/sh\necho real-client\n' > "$SHIM_WORK/global-bin/secretvault"
+chmod +x "$SHIM_WORK/global-bin/secretvault"
+rm -f "$SHIM_TARGET"
+( HOME="$SHIM_WORK/home" bash -c 'export PATH="$1:/usr/bin:/bin"; . "$2"; sv_install_server_shim "$3"' _ "$SHIM_WORK/global-bin" "$REPO_ROOT/scripts/deploy-common.sh" "$SHIM_WORK/server" > "$SHIM_WORK/shadow.log" 2>&1 ); rc=$?
+assert_eq "shim shadow-skip rc" "$rc" "0"
+assert_no_file "shim not created when another secretvault is on PATH" "$SHIM_TARGET"
+assert_contains "shim shadow-skip note" "$SHIM_WORK/shadow.log" "skipping the server shim"
+# Blocker: install-client.sh must treat the marked shim as "no client"
+# (detect returns 1/absent, not 2/unknown) so the install replaces it.
+sed -n '/^  detect_installed_commit()/,/^  }$/p' "$REPO_ROOT/install-client.sh" > "$SHIM_WORK/detect.sh"
+mkdir -p "$SHIM_WORK/cli-home/.local/bin"
+install_shim_for "$SHIM_WORK/server" "$SHIM_WORK/install.log"; rc=$?
+assert_eq "shim reinstall after shadow test rc" "$rc" "0"
+cp "$SHIM_TARGET" "$SHIM_WORK/cli-home/.local/bin/secretvault"
+( export HOME="$SHIM_WORK/cli-home"; . "$SHIM_WORK/detect.sh"; detect_installed_commit >/dev/null 2>&1 ); rc=$?
+assert_eq "install-client detect treats shim as no client" "$rc" "1"
+printf '#!/bin/sh\necho hand-written\n' > "$SHIM_WORK/cli-home/.local/bin/secretvault"
+( export HOME="$SHIM_WORK/cli-home"; . "$SHIM_WORK/detect.sh"; detect_installed_commit >/dev/null 2>&1 ); rc=$?
+assert_eq "install-client detect still unknown for foreign bin" "$rc" "2"
+# Non-blocker fix: the shim temp file comes from mktemp, never a predictable $$ name.
+assert_not_contains "shim temp is not predictable" "$REPO_ROOT/scripts/deploy-common.sh" '.secretvault-shim.$$.tmp'
+assert_contains "shim temp uses mktemp" "$REPO_ROOT/scripts/deploy-common.sh" 'mktemp "$bin_dir/.secretvault-shim.XXXXXX"'
 
 echo ""
 echo "passed: $PASS_N  failed: $FAIL_N"

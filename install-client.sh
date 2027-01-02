@@ -135,6 +135,11 @@ main() {
     # path (matching update.ts) before falling back to unknown.
     local bin_path="$HOME/.local/bin/secretvault"
     if [ -e "$bin_path" ] || [ -L "$bin_path" ]; then
+      # Our marked server-only shim is no client; the install below replaces
+      # it (rm -f on the same path) instead of aborting as an unknown install.
+      if grep -q '^# secretvault-server-shim:' "$bin_path" 2>/dev/null; then
+        return 1
+      fi
       local real=""
       real="$(node -e 'try { process.stdout.write(require("node:fs").realpathSync(process.argv[1])); } catch {}' "$bin_path")"
       if [[ "$real" =~ (^|/)secretvault-cli/([0-9a-fA-F]{40})/packages/mcp-server/dist/index\.js$ ]]; then

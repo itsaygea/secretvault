@@ -1,4 +1,4 @@
-import { access, lstat, mkdtemp, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
+import { access, lstat, mkdtemp, mkdir, open, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -104,9 +104,32 @@ type PathProbe = "yes" | "no" | "unreadable";
 async function probePath(path: string): Promise<PathProbe> {
   try {
     await lstat(path);
+  } catch (error) {
+    return isPermissionError(error) ? "unreadable" : "no";
+  }
+  // lstat succeeds on POSIX for a mode-0000 file in an executable directory;
+  // upgrade-server.sh additionally requires R_OK, so probe readability too.
+  try {
+    await access(path, fsConstants.R_OK);
     return "yes";
   } catch (error) {
     return isPermissionError(error) ? "unreadable" : "no";
+  }
+}
+
+const SERVER_SHIM_MARKER = "# secretvault-server-shim:";
+
+async function isServerShim(path: string): Promise<boolean> {
+  let handle: Awaited<ReturnType<typeof open>> | undefined;
+  try {
+    handle = await open(path, "r");
+    const buf = Buffer.alloc(2048);
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0);
+    return buf.toString("utf8", 0, bytesRead).split(/\r?\n/).some((line) => line.startsWith(SERVER_SHIM_MARKER));
+  } catch {
+    return false;
+  } finally {
+    await handle?.close().catch(() => undefined);
   }
 }
 
@@ -305,9 +328,10 @@ async function dockerServerDirsDefault(): Promise<string[]> {
 
 // ---------------------------------------------------------------------------
 // Detection. Client state comes from the installer's marker/runtime layout.
-// Server validity (compose topology, .env rules, install markers) stays with
-// upgrade-server.sh: detection here only probes locations upgrade-server.sh
-// itself considers, using file existence — never .env/shell-config parsing.
+// Server validity stays with upgrade-server.sh: detection here only probes
+// locations it considers and mirrors install_dir_issue()'s checks (the
+// compose service + a non-empty master key) without trusting any file in
+// them — the server upgrader is always fetched at the target commit.
 // ---------------------------------------------------------------------------
 
 export interface ClientInstallInfo {
@@ -334,11 +358,15 @@ export async function detectClientInstall(home?: string): Promise<ClientInstallI
   const runtimeCommit = await readInstalledCommit(effectiveHome);
   if (runtimeCommit) return { state: "present", commit: runtimeCommit };
 
-  const binProbe = await probePath(join(effectiveHome, ".local", "bin", "secretvault"));
+  const binPath = join(effectiveHome, ".local", "bin", "secretvault");
+  const binProbe = await probePath(binPath);
   if (binProbe === "unreadable") return { state: "unreadable", commit: null };
+  // The server-only installer's marked shim is no client: it neither counts
+  // as an install nor blocks a later client install.
+  const binIsClient = binProbe === "yes" && !(await isServerShim(binPath));
   const runtimeDirProbe = await probePath(join(effectiveHome, ".local", "share", "secretvault-cli"));
   if (runtimeDirProbe === "unreadable") return { state: "unreadable", commit: null };
-  if (markerProbe === "yes" || binProbe === "yes" || runtimeDirProbe === "yes") {
+  if (markerProbe === "yes" || binIsClient || runtimeDirProbe === "yes") {
     return { state: "present", commit: null };
   }
   return { state: "absent", commit: null };
@@ -374,6 +402,25 @@ export async function classifyServerDir(rawDir: string): Promise<ServerDirInfo> 
   const envProbe = await probePath(join(dir, ".env"));
   if (composeProbe === "unreadable" || envProbe === "unreadable") return { kind: "unreadable", dir };
   if (composeProbe !== "yes" || envProbe !== "yes") return { kind: "not-install", dir };
+  // Match upgrade-server.sh install_dir_issue(): a real install has the
+  // secretvault-mcp service and a non-empty master key. File contents are
+  // only pattern-checked here, never parsed, logged, or trusted as code.
+  if (!((await stat(join(dir, "docker-compose.yml")).catch(() => null))?.isFile())
+    || !((await stat(join(dir, ".env")).catch(() => null))?.isFile())) {
+    return { kind: "not-install", dir };
+  }
+  let composeText: string;
+  let envText: string;
+  try {
+    composeText = await readFile(join(dir, "docker-compose.yml"), "utf8");
+    envText = await readFile(join(dir, ".env"), "utf8");
+  } catch (error) {
+    return isPermissionError(error) ? { kind: "unreadable", dir } : { kind: "not-install", dir };
+  }
+  if (!/^[ \t]+secretvault-mcp:[ \t]*$/m.test(composeText)
+    || !/^[ \t]*(?:export[ \t]+)?SECRETVAULT_(?:MASTER_KEY|MASTER_KEY_FILE)=(?:[^ \t\r\n'"]|'[^'\r\n]|"[^"\r\n])/m.test(envText)) {
+    return { kind: "not-install", dir };
+  }
 
   const distFile = (await probePath(join(dir, "docker-compose.dist.yml"))) === "yes";
   const gitCheckout = (await probePath(join(dir, ".git"))) === "yes";
@@ -548,30 +595,6 @@ interface LegResult {
   exitCode: number;
 }
 
-async function locateUpgradeScript(
-  serverDir: string,
-  commit: string,
-  fetchImpl: typeof fetch,
-  temporaryDirectory: string,
-): Promise<string> {
-  const inCheckout = join(serverDir, "upgrade-server.sh");
-  if ((await probePath(inCheckout)) === "yes") return inCheckout;
-  try {
-    if (process.argv[1]) {
-      const runtimePath = await realpath(process.argv[1]);
-      const marker = "/packages/mcp-server/";
-      const at = runtimePath.indexOf(marker);
-      if (at > 0) {
-        const candidate = join(runtimePath.slice(0, at), "upgrade-server.sh");
-        if ((await probePath(candidate)) === "yes") return candidate;
-      }
-    }
-  } catch {
-    // Fall through to the copy fetched at the target commit.
-  }
-  return downloadUpgradeScript(commit, temporaryDirectory, fetchImpl);
-}
-
 async function runServerLeg(opts: {
   serverDir: string;
   target: UpdateTarget;
@@ -581,7 +604,10 @@ async function runServerLeg(opts: {
 }): Promise<LegResult> {
   const temporaryDirectory = await mkdtemp(join(tmpdir(), "secretvault-server-update-"));
   try {
-    const scriptPath = await locateUpgradeScript(opts.serverDir, opts.target.commit, opts.fetchImpl, temporaryDirectory);
+    // Never execute a script found in a detected folder: like the client
+    // installer, run only the copy fetched at the resolved release commit.
+    // This also holds for --dry-run; --check runs no script at all.
+    const scriptPath = await downloadUpgradeScript(opts.target.commit, temporaryDirectory, opts.fetchImpl);
     const scriptArgs = ["--dir", opts.serverDir];
     // Only a pinned target becomes --ref: an implicit latest-release target
     // must keep upgrade-server.sh's own no-downgrade relation check, which
@@ -813,6 +839,9 @@ async function promptForPlan(opts: {
     const answer = (await opts.promptLine(question)).trim();
     const lowered = answer.toLowerCase();
     if (lowered === "q" || lowered === "n" || lowered === "no") return { action: "abort" };
+    // [y/N] means Enter = No. Bare Enter only selects a default on the
+    // multi-server picker, whose prompt says so explicitly.
+    if (answer === "" && !(wantServer && servers.sources.length > 1)) return { action: "abort" };
     if (answer === "" || lowered === "y" || lowered === "yes") {
       if (wantServer && servers.sources.length > 1 && !defaultServerDir) {
         console.log("Several server installs exist, so nothing is preselected: pick a number or type a folder path.");
@@ -833,7 +862,7 @@ async function promptForPlan(opts: {
     }
     // Anything else is treated as a typed server folder.
     if (!wantServer) {
-      console.log("Server updates are disabled by --component client; press Enter to update the client or q to quit.");
+      console.log("Server updates are disabled by --component client; type y to update the client or q to quit.");
       continue;
     }
     const info = await classifyServerDir(answer);
@@ -1182,7 +1211,11 @@ export async function handleUpdateCli(dependencies: UpdateCliDependencies = {}):
     for (const line of summary) console.log(line);
   } catch (error) {
     const message = error instanceof Error ? error.message : "unknown update error";
-    console.error(`\nUpdate failed: ${message}\n`);
+    if (/aborted with ctrl\+d/i.test(message)) {
+      console.log("Update cancelled; nothing was changed.");
+    } else {
+      console.error(`\nUpdate failed: ${message}\n`);
+    }
     process.exitCode = 1;
   }
 }
